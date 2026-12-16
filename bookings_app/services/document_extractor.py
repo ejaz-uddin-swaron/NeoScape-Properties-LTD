@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import requests
 from io import BytesIO
@@ -9,6 +10,8 @@ import fitz  # PyMuPDF
 # pyrefly: ignore [missing-import]
 import docx
 
+logger = logging.getLogger(__name__)
+
 def extract_pdf_text(file_bytes):
     """Extract raw text from PDF bytes using PyMuPDF (fitz)."""
     try:
@@ -17,8 +20,9 @@ def extract_pdf_text(file_bytes):
         for page in doc:
             text += page.get_text()
         return text
-    except Exception as e:
-        return f"[Error extracting PDF text: {str(e)}]"
+    except Exception:
+        logger.exception("PDF text extraction failed")
+        return "[Error extracting PDF text]"
 
 def extract_docx_text(file_bytes):
     """Extract raw text from DOCX bytes using python-docx."""
@@ -39,8 +43,9 @@ def extract_docx_text(file_bytes):
         if table_text:
             full_text += "\n\nTable Data:\n" + "\n".join(table_text)
         return full_text
-    except Exception as e:
-        return f"[Error extracting Word document text: {str(e)}]"
+    except Exception:
+        logger.exception("DOCX text extraction failed")
+        return "[Error extracting Word document text]"
 
 def extract_text_from_url(file_url, file_name=None):
     """Downloads a file and extracts text based on file type."""
@@ -51,8 +56,9 @@ def extract_text_from_url(file_url, file_name=None):
         response = requests.get(file_url, timeout=30)
         response.raise_for_status()
         file_bytes = response.content
-    except Exception as e:
-        return f"[Error fetching document from URL: {str(e)}]"
+    except Exception:
+        logger.exception("Failed to fetch document from URL")
+        return "[Error fetching document from URL]"
     
     # Determine extension
     name = file_name or file_url.split('/')[-1].split('?')[0]
@@ -141,6 +147,7 @@ def process_referencing_checks(app):
         try:
             docs = json.loads(docs)
         except Exception:
+            logger.warning("Failed to parse uploaded_documents JSON for application=%s", app.pk, exc_info=True)
             docs = []
 
     for doc in docs:
@@ -218,13 +225,14 @@ def process_referencing_checks(app):
         )
         content = response.choices[0].message.content
         data = _extract_json_from_text(content)
-    except Exception as e:
+    except Exception:
         # Fallback to default rule-based parsing or mock values if API fails
+        logger.exception("Automated credit extraction failed for application=%s", app.pk)
         data = {
             "credit_score": None,
             "ccj_iva_found": False,
             "missed_payments": 0,
-            "explanation": f"Automated extraction failed. Error: {str(e)}"
+            "explanation": "Automated extraction failed and requires manual review."
         }
 
     # Save check results

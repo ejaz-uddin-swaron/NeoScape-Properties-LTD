@@ -4,6 +4,7 @@ from django.conf import settings
 from django.conf.urls.static import static
 from django.http import JsonResponse
 from django.utils import timezone
+from django.views.decorators.http import require_GET
 from rest_framework import permissions
 
 from drf_yasg.views import get_schema_view
@@ -18,6 +19,7 @@ def root_view(request):
     })
 
 
+@require_GET
 def health_view(request):
     return JsonResponse({
         "status": "ok",
@@ -39,6 +41,7 @@ schema_view = get_schema_view(
 
 urlpatterns = [
     path('', root_view, name='root'),
+    path('health', health_view, name='health-no-slash'),
     path('health/', health_view, name='health'),
     path('admin/', admin.site.urls),
     path('api/auth/', include('accounts.urls')),

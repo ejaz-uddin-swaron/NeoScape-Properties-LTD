@@ -121,8 +121,8 @@ class SupabaseStorage:
         if hasattr(file, 'seek'):
             try:
                 file.seek(0)
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError):
+                logger.debug("Could not seek uploaded file to start", exc_info=True)
         file_content = file.read()
         if not file_content:
             raise FileValidationError("Uploaded file is empty.")

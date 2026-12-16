@@ -256,7 +256,11 @@ class TenantAssignmentListView(APIView):
                 if get_user_role(assignment.tenant) == ROLE_CUSTOMER:
                     assign_role(assignment.tenant, ROLE_TENANT, actor=request.user)
             except Exception:
-                pass
+                logger.exception(
+                    "Failed to auto-promote user=%s to tenant role after assignment=%s",
+                    assignment.tenant_id,
+                    assignment.pk,
+                )
 
             return Response({
                 'success': True,
@@ -562,9 +566,9 @@ class ChatMessageView(APIView):
                     from bookings_app.services.document_extractor import extract_text_from_url
                     msg.extracted_text = extract_text_from_url(msg.file_url, msg.file_name)
                     msg.save(update_fields=['extracted_text'])
-                except Exception as e:
+                except Exception:
                     # Log but don't fail message creation
-                    print(f"Extraction failed: {str(e)}")
+                    logger.exception("Document text extraction failed for chat message=%s", msg.pk)
                 
                 # Copy file to tenant documents if sent by an admin
                 if user_is_admin:
@@ -580,8 +584,8 @@ class ChatMessageView(APIView):
                             status='approved',
                             admin_notes="Uploaded via Admin Chat"
                         )
-                    except Exception as e:
-                        print(f"Failed to save document to tenant profile: {str(e)}")
+                    except Exception:
+                        logger.exception("Failed to copy chat attachment to tenant documents for message=%s", msg.pk)
                     
             return Response({'success': True, 'data': serializers.ChatMessageSerializer(msg).data}, status=201)
         return Response({'success': False, 'error': serializer.errors}, status=400)
@@ -707,8 +711,12 @@ Extracted Document Texts (shared terms/inventories):
                 'data': serializers.TenancyAgreementSerializer(agreement).data
             })
             
-        except Exception as e:
-            return Response({'success': False, 'error': f"AI Agreement generation failed: {str(e)}"}, status=500)
+        except Exception:
+            logger.exception("AI agreement generation failed for channel=%s", channel_id)
+            return Response(
+                {'success': False, 'error': 'Failed to generate tenancy agreement. Please try again later.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 # ─── Tenancy Agreement Signatures & Review API ─────────────────────────────────
@@ -947,9 +955,9 @@ class ReferencingApplicationListCreateView(APIView):
 
         def _send_email():
             try:
-                send_mail(subject, body, from_email, [applicant_email], fail_silently=True)
+                send_mail(subject, body, from_email, [applicant_email], fail_silently=False)
             except Exception:
-                pass
+                logger.exception("Failed to send referencing invite email for application=%s", app.pk)
 
         threading.Thread(target=_send_email, daemon=True).start()
 
@@ -1081,9 +1089,10 @@ class PublicReferencingDetailView(APIView):
         from .services.document_extractor import process_referencing_checks
         try:
             process_referencing_checks(app)
-        except Exception as e:
+        except Exception:
             # Let the status still be submitted, but log the check error
-            app.landlord_override_notes = f"Auto-checks error: {str(e)}"
+            logger.exception("Automated referencing checks failed for application=%s", app.pk)
+            app.landlord_override_notes = "Automated checks encountered an error and require manual review."
             app.save()
 
         return Response({'success': True, 'data': serializers.PublicReferencingApplicationSerializer(app).data})
@@ -1157,8 +1166,12 @@ class GenerateReferencingReportView(APIView):
                 'report_file_path': app.report_pdf_url,
                 'data': serializers.ReferencingApplicationSerializer(app).data
             })
-        except Exception as e:
-            return Response({'success': False, 'error': f'Failed to generate report: {str(e)}'}, status=500)
+        except Exception:
+            logger.exception("Referencing report generation failed for application=%s", pk)
+            return Response(
+                {'success': False, 'error': 'Failed to generate referencing report. Please try again later.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 class DownloadReferencingReportView(APIView):
@@ -1292,8 +1305,12 @@ class StripeCheckoutSessionView(APIView):
                 'checkout_url': session.url,
                 'session_id': session.id,
             })
-        except Exception as e:
-            return Response({'success': False, 'error': str(e)}, status=500)
+        except Exception:
+            logger.exception("Stripe checkout session creation failed for payment=%s", payment.pk)
+            return Response(
+                {'success': False, 'error': 'Unable to initiate payment session. Please try again later.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 class StripeWebhookView(APIView):
@@ -1343,7 +1360,10 @@ class StripeWebhookView(APIView):
                         'payment_method', 'stripe_payment_intent_id'
                     ])
                 except (RentPayment.DoesNotExist, ValueError, TypeError):
-                    pass
+                    logger.warning(
+                        "[StripeWebhookView] Could not match payment_id=%r to a RentPayment record",
+                        payment_id,
+                    )
 
         return Response({'status': 'ok'})
 
@@ -1373,9 +1393,15 @@ class StripePaymentSuccessView(APIView):
 
         try:
             session = stripe.checkout.Session.retrieve(session_id)
-        except Exception as e:
-            logger.error(f"[StripePaymentSuccessView] Stripe session.retrieve failed: {str(e)}")
-            return Response({'success': False, 'error': f'Stripe retrieve error: {str(e)}'}, status=400)
+        except stripe.error.InvalidRequestError:
+            logger.warning("[StripePaymentSuccessView] Invalid Stripe session_id=%r", session_id, exc_info=True)
+            return Response({'success': False, 'error': 'Invalid payment session.'}, status=400)
+        except Exception:
+            logger.exception("[StripePaymentSuccessView] Stripe session.retrieve failed for session_id=%r", session_id)
+            return Response(
+                {'success': False, 'error': 'Unable to verify payment session. Please try again later.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         if session.payment_status != 'paid':
             logger.warning(f"[StripePaymentSuccessView] Session {session_id} payment status is '{session.payment_status}' instead of 'paid'")

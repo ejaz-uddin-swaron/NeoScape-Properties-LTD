@@ -1,3 +1,4 @@
+import logging
 import jwt
 from functools import lru_cache
 from django.conf import settings
@@ -6,6 +7,8 @@ from rest_framework import authentication, exceptions
 from jwt import InvalidTokenError, PyJWKClient
 from .models import Client
 from .roles import resolve_initial_role
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_url(url: str) -> str:
@@ -25,8 +28,9 @@ def _decode_supabase_jwt(token: str) -> dict:
 
     try:
         header = jwt.get_unverified_header(token)
-    except Exception as exc:
-        raise exceptions.AuthenticationFailed(f'Invalid token header: {exc}')
+    except Exception:
+        logger.warning("Failed to parse JWT header", exc_info=True)
+        raise exceptions.AuthenticationFailed('Invalid token header.')
 
     alg = header.get('alg')
     if not alg:
@@ -68,8 +72,9 @@ def _decode_supabase_jwt(token: str) -> dict:
         raise exceptions.AuthenticationFailed(f'Unsupported JWT algorithm: {alg}')
     except jwt.ExpiredSignatureError:
         raise exceptions.AuthenticationFailed('Token has expired.')
-    except InvalidTokenError as exc:
-        raise exceptions.AuthenticationFailed(f'Invalid token: {exc}')
+    except InvalidTokenError:
+        logger.warning("Supabase JWT validation failed", exc_info=True)
+        raise exceptions.AuthenticationFailed('Invalid token.')
 
 
 class SupabaseAuthentication(authentication.BaseAuthentication):

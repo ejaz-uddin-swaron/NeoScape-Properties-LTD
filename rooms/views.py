@@ -69,7 +69,7 @@ class RoomListAPIView(generics.ListCreateAPIView):
                 try:
                     queryset = queryset.filter(amenities__contains=[amenity])
                 except Exception:
-                    pass
+                    logger.warning("Amenities filter failed for amenity=%r", amenity, exc_info=True)
         return queryset
 
     def list(self, request, *args, **kwargs):
@@ -286,7 +286,10 @@ class BookingInterestView(APIView):
                         link='/admin/management?tab=interests',
                     )
             except Exception:
-                pass  # Don't fail if notification creation fails
+                logger.exception(
+                    "Failed to create admin notification for booking interest=%s",
+                    interest.pk,
+                )
 
             return Response({
                 'success': True,
@@ -422,7 +425,10 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
                             link='/admin/management',
                         )
                 except Exception:
-                    pass
+                    logger.exception(
+                        "Failed to create admin notification for document=%s",
+                        doc.pk,
+                    )
             else:
                 # Admins can create any document
                 room_id = serializer.validated_data.get('room_id') or request.data.get('roomId')
@@ -511,7 +517,10 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
                            link='/tenant/documents',
                         )
                     except Exception:
-                        pass
+                        logger.exception(
+                            "Failed to create review notification for document=%s",
+                            instance.pk,
+                        )
 
             return Response({'success': True, 'data': self.get_serializer(instance).data})
         return Response({'success': False, 'error': serializer.errors}, status=400)

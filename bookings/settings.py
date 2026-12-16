@@ -273,6 +273,9 @@ STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 WHITENOISE_USE_FINDERS = True
 STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
     'staticfiles': {
         'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage',
     },
@@ -286,6 +289,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # ── Production Security Settings ──────────────────────────────────────
 if not DEBUG:
     SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r'^health/?$']
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
@@ -305,11 +309,6 @@ EMAIL_HOST_USER = env("EMAIL", default="")
 EMAIL_HOST_PASSWORD = env("EMAIL_PASSWORD", default="")
 
 FERNET_SECRET_KEY = os.environ.get("FERNET_SECRET_KEY")
-
-# Static files (CSS, JavaScript, Images)
-STATIC_URL = '/static/'
-STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
 
 # Media / Uploads
 MEDIA_URL = '/media/'
