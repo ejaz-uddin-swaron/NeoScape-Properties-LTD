@@ -64,6 +64,7 @@ ADMIN_ENDPOINTS = [
     ('get', '/api/bookings/'),
     ('get', '/api/bookings/tenant-assignments/'),
     ('get', '/api/bookings/rent-schedules/'),
+    ('get', '/api/bookings/referencing/'),
 ]
 
 

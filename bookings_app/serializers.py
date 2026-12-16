@@ -312,4 +312,16 @@ class ReferencingApplicationSerializer(serializers.ModelSerializer):
         return resolved_docs
 
 
+class PublicReferencingApplicationSerializer(ReferencingApplicationSerializer):
+    """Applicant-facing serializer that omits internal landlord assessment fields."""
+
+    class Meta(ReferencingApplicationSerializer.Meta):
+        fields = [
+            'id', 'token', 'property_room', 'property_name', 'property_location',
+            'landlord_username', 'landlord_full_name',
+            'applicant_name', 'applicant_email', 'applicant_phone',
+            'application_data', 'uploaded_documents',
+            'status', 'status_display', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'token', 'status', 'created_at', 'updated_at']
 

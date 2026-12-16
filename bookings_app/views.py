@@ -5,7 +5,7 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.throttling import UserRateThrottle, AnonRateThrottle
 from rooms.permissions import IsAdmin, IsTenant, IsAdminOrTenant
-from accounts.permissions import IsAdminOrTenantRole, IsOwnerOrAdmin
+from accounts.permissions import IsAdminOrTenantRole, IsAdminUserRole, IsOwnerOrAdmin
 from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_role, is_admin, is_owner, is_owner_or_admin
 from rooms.models import Room
 from .models import Booking, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement
@@ -770,9 +770,9 @@ from .models import ReferencingApplication
 
 class ReferencingApplicationListCreateView(APIView):
     """
-    Landlord views for managing Tenant Referencing invites and submissions.
+    Admin/Landlord views for managing Tenant Referencing invites and submissions.
     """
-    permission_classes = [IsAuthenticated] # Assume any authenticated user is staff/landlord for now
+    permission_classes = [IsAdminUserRole]
 
     def get(self, request):
         applications = ReferencingApplication.objects.filter(is_archived_or_deleted=False).order_by('-created_at')
@@ -832,7 +832,7 @@ class ReferencingApplicationListCreateView(APIView):
 
 
 class ReferencingApplicationDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUserRole]
 
     def get(self, request, pk):
         try:
@@ -922,7 +922,7 @@ class PublicReferencingDetailView(APIView):
             app = ReferencingApplication.objects.get(token=token, is_archived_or_deleted=False)
         except ReferencingApplication.DoesNotExist:
             return Response({'success': False, 'error': 'Invalid referencing token'}, status=404)
-        return Response({'success': True, 'data': serializers.ReferencingApplicationSerializer(app).data})
+        return Response({'success': True, 'data': serializers.PublicReferencingApplicationSerializer(app).data})
 
     def post(self, request, token):
         try:
@@ -930,9 +930,19 @@ class PublicReferencingDetailView(APIView):
         except ReferencingApplication.DoesNotExist:
             return Response({'success': False, 'error': 'Invalid referencing token'}, status=404)
 
+        if app.status != 'invited':
+            return Response(
+                {'success': False, 'error': 'This referencing application has already been submitted.'},
+                status=400,
+            )
+
         # Save tenant submission data
         application_data = request.data.get('application_data', {})
         uploaded_documents = request.data.get('uploaded_documents', [])
+        if not isinstance(application_data, dict):
+            return Response({'success': False, 'error': 'application_data must be a JSON object'}, status=400)
+        if not isinstance(uploaded_documents, list):
+            return Response({'success': False, 'error': 'uploaded_documents must be a list'}, status=400)
 
         app.application_data = application_data
         app.uploaded_documents = uploaded_documents
@@ -948,7 +958,7 @@ class PublicReferencingDetailView(APIView):
             app.landlord_override_notes = f"Auto-checks error: {str(e)}"
             app.save()
 
-        return Response({'success': True, 'data': serializers.ReferencingApplicationSerializer(app).data})
+        return Response({'success': True, 'data': serializers.PublicReferencingApplicationSerializer(app).data})
 
 
 class ReferencingDocumentUploadView(APIView):
@@ -1007,7 +1017,7 @@ class ReferencingDocumentUploadView(APIView):
 
 class GenerateReferencingReportView(APIView):
     """Landlord-only: Generate a PDF referencing report for a given application."""
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUserRole]
     throttle_classes = [UserRateThrottle]
 
     def post(self, request, pk):
@@ -1040,7 +1050,7 @@ class DownloadReferencingReportView(APIView):
     Generates a fresh signed URL for Supabase-stored files, or serves local files
     with proper Content-Disposition headers.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUserRole]
 
     def get(self, request, pk):
         try:
