@@ -21,8 +21,9 @@ from rest_framework.test import APIClient
 
 from accounts.models import Client
 from accounts.tests import make_supabase_token
+from core.models import Notification
 from core.storage_backends import supabase_storage
-from rooms.models import PropertyDocument
+from rooms.models import BookingInterest, PropertyDocument
 
 
 def _assert_test_database():
@@ -349,3 +350,83 @@ class DocumentStorageSecurityTests(TestCase):
                     self.assertEqual(r_size.status_code, 400, f"{endpoint}: {r_size.content}")
 
                 bucket_proxy.upload.assert_not_called()
+
+
+class PublicEndpointThrottlingTests(TestCase):
+    """Medium Security Issue #12: DRF throttling & public inquiry spam protection."""
+
+    @classmethod
+    def setUpClass(cls):
+        _assert_test_database()
+        super().setUpClass()
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+
+        self.admin_sub = str(uuid.uuid4())
+        self.tenant_sub = str(uuid.uuid4())
+
+        self.admin = User.objects.create(username=self.admin_sub, email='admin-throttle@neoscape.test')
+        Client.objects.create(user=self.admin, role='admin', mobile_no='', image='')
+
+        self.tenant = User.objects.create(username=self.tenant_sub, email='tenant-throttle@neoscape.test')
+        Client.objects.create(user=self.tenant, role='tenant', mobile_no='', image='')
+
+    def tearDown(self):
+        cache.clear()
+        super().tearDown()
+
+    def _inquiry_payload(self, idx):
+        return {
+            'name': f'Prospective Tenant {idx}',
+            'email': f'prospect{idx}@example.com',
+            'phone': '07700900000',
+            'message': 'Interested in viewing this room.',
+            'property_name': 'NeoScape Central',
+        }
+
+    def test_default_throttle_classes_and_rates_configured(self):
+        drf = settings.REST_FRAMEWORK
+        self.assertIn('rest_framework.throttling.AnonRateThrottle', drf['DEFAULT_THROTTLE_CLASSES'])
+        self.assertIn('rest_framework.throttling.UserRateThrottle', drf['DEFAULT_THROTTLE_CLASSES'])
+        self.assertIn('rest_framework.throttling.ScopedRateThrottle', drf['DEFAULT_THROTTLE_CLASSES'])
+        self.assertIn('public_inquiry', drf['DEFAULT_THROTTLE_RATES'])
+        self.assertIn('public_referencing', drf['DEFAULT_THROTTLE_RATES'])
+
+    def test_public_inquiry_throttles_after_limit_and_prevents_admin_notification_flood(self):
+        for i in range(5):
+            resp = self.client.post('/api/rooms/public/interest/', self._inquiry_payload(i), format='json')
+            self.assertEqual(resp.status_code, 201, resp.content)
+
+        self.assertEqual(BookingInterest.objects.count(), 5)
+        self.assertEqual(Notification.objects.filter(user=self.admin).count(), 5)
+
+        throttled_resp = self.client.post('/api/rooms/public/interest/', self._inquiry_payload(5), format='json')
+        self.assertEqual(throttled_resp.status_code, 429, throttled_resp.content)
+        self.assertIn('Retry-After', throttled_resp.headers)
+        self.assertEqual(BookingInterest.objects.count(), 5)
+        self.assertEqual(Notification.objects.filter(user=self.admin).count(), 5)
+
+    def test_public_referencing_scoped_throttle_enforced(self):
+        for _ in range(15):
+            resp = self.client.get('/api/bookings/referencing/public/nonexistent-token/')
+            self.assertEqual(resp.status_code, 404, resp.content)
+
+        throttled_resp = self.client.get('/api/bookings/referencing/public/nonexistent-token/')
+        self.assertEqual(throttled_resp.status_code, 429, throttled_resp.content)
+
+    def test_authenticated_requests_unaffected_by_public_inquiry_throttle(self):
+        for i in range(5):
+            resp = self.client.post('/api/rooms/public/interest/', self._inquiry_payload(i), format='json')
+            self.assertEqual(resp.status_code, 201, resp.content)
+
+        throttled_resp = self.client.post('/api/rooms/public/interest/', self._inquiry_payload(5), format='json')
+        self.assertEqual(throttled_resp.status_code, 429, throttled_resp.content)
+
+        token = make_supabase_token(sub=self.tenant_sub)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+
+        for url in ('/api/me', '/api/notifications/', '/api/rooms/documents/'):
+            auth_resp = self.client.get(url)
+            self.assertEqual(auth_resp.status_code, 200, f"{url}: {auth_resp.content}")

@@ -264,6 +264,7 @@ class BookingInterestView(APIView):
     """Public: submit booking/contact interest. No auth required."""
     permission_classes = []
     authentication_classes = []
+    throttle_scope = 'public_inquiry'
 
     def post(self, request):
         serializer = BookingInterestCreateSerializer(data=request.data)

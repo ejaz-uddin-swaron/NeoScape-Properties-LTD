@@ -6,7 +6,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.throttling import UserRateThrottle, AnonRateThrottle
+from rest_framework.throttling import UserRateThrottle
 from rooms.permissions import IsAdmin, IsTenant, IsAdminOrTenant
 from accounts.permissions import IsAdminOrTenantRole, IsAdminUserRole, IsOwnerOrAdmin
 from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_role, is_admin, is_owner, is_owner_or_admin
@@ -1043,7 +1043,7 @@ class ReferencingApplicationDetailView(APIView):
 
 class PublicReferencingDetailView(APIView):
     permission_classes = [] # Public view
-    throttle_classes = [AnonRateThrottle, UserRateThrottle]
+    throttle_scope = 'public_referencing'
 
     def get(self, request, token):
         try:
@@ -1091,7 +1091,7 @@ class PublicReferencingDetailView(APIView):
 
 class ReferencingDocumentUploadView(APIView):
     permission_classes = [] # Allow public application upload
-    throttle_classes = [AnonRateThrottle, UserRateThrottle]
+    throttle_scope = 'public_referencing'
 
     def post(self, request):
         uploaded_file = request.FILES.get('file')
