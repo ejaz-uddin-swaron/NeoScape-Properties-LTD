@@ -1,3 +1,4 @@
+import logging
 from . import models
 from . import serializers
 from rest_framework.views import APIView
@@ -7,6 +8,8 @@ from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from .permissions import IsAdminUserRole, IsAdminOrTenantRole
 from .roles import VALID_ROLES, assign_role, get_user_role
+
+logger = logging.getLogger(__name__)
 
 # Profile management views.
 # Authentication (login/register/password) is handled entirely by Supabase.
@@ -52,7 +55,11 @@ class UploadProfileImageView(APIView):
         if 'profile_image' not in request.FILES:
             return Response({'error': 'No image provided'}, status=status.HTTP_400_BAD_REQUEST)
 
-        from core.storage_backends import supabase_storage
+        from core.storage_backends import (
+            supabase_storage,
+            FileValidationError,
+            StorageServiceError,
+        )
 
         profile_image = request.FILES['profile_image']
 
@@ -75,8 +82,14 @@ class UploadProfileImageView(APIView):
                 'message': 'Profile image uploaded successfully',
                 'image_url': image_url
             })
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except FileValidationError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except (StorageServiceError, Exception):
+            logger.exception("Profile image upload failed for user=%s", request.user.pk)
+            return Response(
+                {'error': 'File storage service is temporarily unavailable. Please try again later.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
 
 class ManageUserRoleView(APIView):

@@ -1,3 +1,4 @@
+import logging
 from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -13,10 +14,17 @@ from .serializers import (
 )
 from django.db.models import Q
 from .permissions import IsAdmin, IsTenant, IsAdminOrTenant
+from accounts.permissions import IsOwnerOrAdmin
 from accounts.roles import is_admin, is_owner_or_admin
 from django.utils import timezone
 from django.conf import settings
-from core.storage_backends import supabase_storage
+from core.storage_backends import (
+    supabase_storage,
+    FileValidationError,
+    StorageServiceError,
+)
+
+logger = logging.getLogger(__name__)
 
 
 # ─── Admin Room Views (existing) ──────────────────────────────────────────────
@@ -348,6 +356,37 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
 
         serializer = self.get_serializer(data=request.data)
         if serializer.is_valid():
+            uploaded_url = ''
+            uploaded_path = ''
+            file = request.FILES.get('file')
+            if file:
+                if not is_admin(user):
+                    owner_id = user.id
+                else:
+                    owner_id = (
+                        serializer.validated_data.get('tenant_id')
+                        or request.data.get('tenantId')
+                        or user.id
+                    )
+                bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
+                try:
+                    uploaded_url, uploaded_path = supabase_storage.upload_document_with_path(
+                        file,
+                        bucket_name=bucket,
+                        folder=f'documents/{owner_id}',
+                    )
+                except FileValidationError as exc:
+                    return Response({'success': False, 'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+                except (StorageServiceError, Exception):
+                    logger.exception("Document upload failed during document creation for user=%s", user.pk)
+                    return Response(
+                        {
+                            'success': False,
+                            'error': 'File storage service is temporarily unavailable. Please try again later.',
+                        },
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+
             if not is_admin(user):
                 # Tenants can only create documents for themselves
                 # Look up their active assignment to populate property, room, and assignment FKs
@@ -363,6 +402,8 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
                     room=room,
                     property_id=prop_id,
                     assignment=assignment,
+                    file_url=uploaded_url,
+                    storage_path=uploaded_path,
                     status='pending'  # Force pending status for tenant uploads
                 )
 
@@ -399,6 +440,8 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
                     property_id=prop_id or "",
                     tenant_id=tenant_id,
                     assignment_id=assignment_id,
+                    file_url=uploaded_url,
+                    storage_path=uploaded_path,
                     uploaded_by=user
                 )
 
@@ -410,7 +453,8 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
     """Consolidated document detail, update, review, and delete."""
     queryset = PropertyDocument.objects.all()
     serializer_class = PropertyDocumentSerializer
-    permission_classes = [IsAdminOrTenant]
+    permission_classes = [IsAdminOrTenant, IsOwnerOrAdmin]
+    owner_fields = ('tenant', 'uploaded_by')
 
     def get_object(self):
         instance = super().get_object()
@@ -473,9 +517,50 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        if instance.file_url:
-            bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
-            supabase_storage.delete_file_from_url(instance.file_url, bucket)
+        if not is_owner_or_admin(request.user, instance, ('tenant', 'uploaded_by')):
+            raise PermissionDenied("You do not have permission to delete this document.")
+
+        bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
+        candidate_path = instance.storage_path or supabase_storage.extract_storage_path(instance.file_url, bucket)
+        owner_ids = {uid for uid in (instance.tenant_id, instance.uploaded_by_id) if uid is not None}
+
+        if candidate_path:
+            if not is_admin(request.user):
+                user_prefix = f'documents/{request.user.id}/'
+                allowed = (
+                    supabase_storage.is_path_within_prefix(candidate_path, user_prefix)
+                    and any(
+                        supabase_storage.is_path_within_prefix(candidate_path, f'documents/{uid}/')
+                        for uid in owner_ids
+                    )
+                )
+            else:
+                if owner_ids:
+                    allowed = any(
+                        supabase_storage.is_path_within_prefix(candidate_path, f'documents/{uid}/')
+                        for uid in owner_ids
+                    )
+                else:
+                    allowed = supabase_storage.is_path_within_prefix(candidate_path, 'documents/')
+
+            if allowed:
+                try:
+                    supabase_storage.delete_file(candidate_path, bucket)
+                except StorageServiceError:
+                    logger.exception(
+                        "Failed to delete storage object %s for document %s",
+                        candidate_path,
+                        instance.pk,
+                    )
+            else:
+                logger.warning(
+                    "Blocked storage delete for document %s: path %r outside allowed owner prefix (user=%s, owners=%s)",
+                    instance.pk,
+                    candidate_path,
+                    request.user.pk,
+                    sorted(owner_ids),
+                )
+
         instance.delete()
         return Response({'success': True, 'message': 'Document deleted'})
 
@@ -487,15 +572,28 @@ class PropertyDocumentUploadView(APIView):
     def post(self, request):
         file = request.FILES.get('file')
         if not file:
-            return Response({'success': False, 'error': 'No file uploaded'}, status=400)
+            return Response({'success': False, 'error': 'No file uploaded'}, status=status.HTTP_400_BAD_REQUEST)
 
         bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
 
         try:
-            url = supabase_storage.upload_document(file, bucket_name=bucket, folder='documents')
-            return Response({'success': True, 'data': {'url': url}})
-        except Exception as exc:
-            return Response({'success': False, 'error': str(exc)}, status=500)
+            url, storage_path = supabase_storage.upload_document_with_path(
+                file,
+                bucket_name=bucket,
+                folder=f'documents/{request.user.id}',
+            )
+            return Response({'success': True, 'data': {'url': url, 'storagePath': storage_path}})
+        except FileValidationError as exc:
+            return Response({'success': False, 'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except (StorageServiceError, Exception):
+            logger.exception("Document upload failed for user=%s", request.user.pk)
+            return Response(
+                {
+                    'success': False,
+                    'error': 'File storage service is temporarily unavailable. Please try again later.',
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
 
 

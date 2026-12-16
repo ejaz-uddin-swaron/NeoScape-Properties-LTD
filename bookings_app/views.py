@@ -1,3 +1,4 @@
+import logging
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -10,6 +11,8 @@ from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_rol
 from rooms.models import Room
 from .models import Booking, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement
 from . import serializers
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -968,51 +971,40 @@ class ReferencingDocumentUploadView(APIView):
     def post(self, request):
         uploaded_file = request.FILES.get('file')
         if not uploaded_file:
-            return Response({'success': False, 'error': 'No file uploaded'}, status=400)
+            return Response({'success': False, 'error': 'No file uploaded'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Bump file size limit to 10MB (10 * 1024 * 1024)
-        max_size = 10 * 1024 * 1024
-        if uploaded_file.size > max_size:
-            return Response({'success': False, 'error': 'File exceeds maximum 10MB limit'}, status=400)
+        from core.storage_backends import (
+            supabase_storage,
+            FileValidationError,
+            StorageServiceError,
+        )
 
-        # Validate file extensions
-        ext = uploaded_file.name.split('.')[-1].lower()
-        allowed_extensions = {'pdf', 'jpg', 'jpeg', 'png', 'webp'}
-        if ext not in allowed_extensions:
-            return Response({'success': False, 'error': f'Unsupported file format .{ext}'}, status=400)
-
-        from core.storage_backends import supabase_storage
         try:
-            # Upload to private bucket
-            public_url = supabase_storage.upload_document(uploaded_file, bucket_name='documents', folder='referencing')
-            
-            # Extract private path
-            path_marker = "/object/public/documents/"
-            if path_marker in public_url:
-                file_path = public_url.split(path_marker)[-1]
-            else:
-                file_path = f"referencing/{public_url.split('/')[-1].split('?')[0]}"
-            
-            # Generate a 60-minute signed URL
+            _, file_path = supabase_storage.upload_document_with_path(
+                uploaded_file,
+                bucket_name='documents',
+                folder='referencing',
+                max_size=10 * 1024 * 1024,
+                allowed_extensions={'.pdf', '.jpg', '.jpeg', '.png', '.webp'},
+            )
             signed_url = supabase_storage.create_signed_url(file_path, bucket_name='documents', expires_in=3600)
-            
             return Response({
                 'success': True,
                 'file_url': signed_url,
                 'file_path': file_path,
-                'file_name': uploaded_file.name
+                'file_name': uploaded_file.name,
             })
-        except Exception as e:
-            # Fallback to local storage if Supabase is not configured
-            from django.core.files.storage import default_storage
-            file_path = default_storage.save(f'referencing_docs/{secrets.token_hex(8)}_{uploaded_file.name}', uploaded_file)
-            file_url = request.build_absolute_uri(settings.MEDIA_URL + file_path)
-            return Response({
-                'success': True,
-                'file_url': file_url,
-                'file_path': file_path,
-                'file_name': uploaded_file.name
-            })
+        except FileValidationError as exc:
+            return Response({'success': False, 'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except (StorageServiceError, Exception):
+            logger.exception("Referencing document upload failed")
+            return Response(
+                {
+                    'success': False,
+                    'error': 'File storage service is temporarily unavailable. Please try again later.',
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
 
 class GenerateReferencingReportView(APIView):

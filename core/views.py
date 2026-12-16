@@ -1,3 +1,4 @@
+import logging
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.views import APIView
@@ -8,7 +9,13 @@ from rest_framework import status
 from rooms.models import Room
 from accounts.permissions import IsAdminUserRole as IsAdmin
 from accounts.roles import get_user_role
-from core.storage_backends import supabase_storage
+from core.storage_backends import (
+    supabase_storage,
+    FileValidationError,
+    StorageServiceError,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class UploadImagesView(APIView):
@@ -30,12 +37,19 @@ class UploadImagesView(APIView):
             try:
                 url = supabase_storage.upload_image(f, bucket_name='images', folder='uploads')
                 saved_urls.append(url)
-            except Exception as e:
+            except FileValidationError as e:
                 return Response({
                     'success': False,
                     'error': str(e),
-                    'status': 500
-                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    'status': 400
+                }, status=status.HTTP_400_BAD_REQUEST)
+            except (StorageServiceError, Exception):
+                logger.exception("Image upload failed for user=%s", request.user.pk)
+                return Response({
+                    'success': False,
+                    'error': 'File storage service is temporarily unavailable. Please try again later.',
+                    'status': 503
+                }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         return Response({'success': True, 'data': {'urls': saved_urls}})
 

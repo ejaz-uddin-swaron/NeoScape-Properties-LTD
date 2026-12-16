@@ -56,7 +56,8 @@ class PropertyDocumentSerializer(serializers.ModelSerializer):
     tenantId = serializers.IntegerField(write_only=True, required=False, allow_null=True)
     assignmentId = serializers.IntegerField(write_only=True, required=False, allow_null=True)
     
-    fileUrl = serializers.CharField(source='file_url')
+    fileUrl = serializers.CharField(source='file_url', read_only=True)
+    storagePath = serializers.CharField(source='storage_path', read_only=True)
     adminNotes = serializers.CharField(source='admin_notes', required=False, allow_blank=True)
     expiryDate = serializers.DateField(source='expiry_date', required=False, allow_null=True)
     renewalDate = serializers.DateField(source='renewal_date', required=False, allow_null=True)
@@ -68,11 +69,11 @@ class PropertyDocumentSerializer(serializers.ModelSerializer):
         model = PropertyDocument
         fields = [
             'id', 'propertyId', 'roomId', 'tenantId', 'assignmentId',
-            'name', 'type', 'description', 'fileUrl', 'status',
+            'name', 'type', 'description', 'fileUrl', 'storagePath', 'status',
             'reminderDays', 'notes', 'adminNotes', 'metadata',
             'uploadDate', 'expiryDate', 'renewalDate', 'reviewedAt'
         ]
-        read_only_fields = ['id', 'uploadDate', 'reviewedAt']
+        read_only_fields = ['id', 'fileUrl', 'storagePath', 'uploadDate', 'reviewedAt']
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
