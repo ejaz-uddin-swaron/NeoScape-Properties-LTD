@@ -99,6 +99,30 @@ class RentSchedule(models.Model):
         return f"{self.room_name} - {self.tenant_name} (£{self.monthly_rent}/month)"
 
 
+class RentPaymentQuerySet(models.QuerySet):
+    """QuerySet providing timezone-aware filtering for effective RentPayment statuses."""
+
+    def overdue(self, reference_date=None):
+        """Return payments stored as overdue or pending past their due date."""
+        today = reference_date or timezone.localdate()
+        return self.filter(
+            models.Q(status='overdue') | models.Q(status='pending', due_date__lt=today)
+        )
+
+    def pending(self, reference_date=None):
+        """Return pending payments whose due date is today or in the future."""
+        today = reference_date or timezone.localdate()
+        return self.filter(status='pending', due_date__gte=today)
+
+    def with_status(self, status_value, reference_date=None):
+        """Filter payments by effective status without relying on stale stored strings."""
+        if status_value == 'overdue':
+            return self.overdue(reference_date=reference_date)
+        if status_value == 'pending':
+            return self.pending(reference_date=reference_date)
+        return self.filter(status=status_value)
+
+
 class RentPayment(models.Model):
     STATUS_CHOICES = (
         ('pending', 'Pending'),
@@ -119,11 +143,24 @@ class RentPayment(models.Model):
     stripe_payment_intent_id = models.CharField(max_length=255, blank=True, null=True)
     created_at = models.DateTimeField(default=timezone.now)
 
+    objects = RentPaymentQuerySet.as_manager()
+
     class Meta:
         ordering = ['-due_date']
 
+    def get_effective_status(self, reference_date=None):
+        """Compute current status dynamically so past-due pending payments report overdue."""
+        today = reference_date or timezone.localdate()
+        if self.status == 'pending' and self.due_date < today:
+            return 'overdue'
+        return self.status
+
+    @property
+    def effective_status(self):
+        return self.get_effective_status()
+
     def __str__(self):
-        return f"Payment {self.due_date} - {self.status}"
+        return f"Payment {self.due_date} - {self.effective_status}"
 
 
 class ChatChannel(models.Model):

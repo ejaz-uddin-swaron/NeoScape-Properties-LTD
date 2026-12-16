@@ -15,12 +15,17 @@ class BookingSerializer(serializers.ModelSerializer):
 
 
 class RentPaymentSerializer(serializers.ModelSerializer):
+    status = serializers.SerializerMethodField()
+
     class Meta:
         model = RentPayment
         fields = [
             'id', 'due_date', 'paid_date', 'amount', 'paid_amount', 'status',
             'payment_method', 'notes', 'created_at'
         ]
+
+    def get_status(self, obj):
+        return obj.effective_status
 
 
 class RentScheduleSerializer(serializers.ModelSerializer):

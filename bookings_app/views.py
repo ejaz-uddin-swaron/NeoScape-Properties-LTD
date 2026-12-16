@@ -1,5 +1,6 @@
 import logging
 from django.conf import settings
+from django.db.models import Prefetch
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -70,13 +71,34 @@ class UpdateBookingStatusView(APIView):
         return Response({'success': True, 'data': {'id': b.id, 'status': b.status, 'updatedAt': b.updated_at.isoformat()}})
 
 
+VALID_RENT_PAYMENT_STATUSES = frozenset({'pending', 'paid', 'partial', 'overdue'})
+
+
+def _get_payment_history_prefetch(payment_status):
+    """Build a Prefetch for payment_history, optionally filtered by effective status."""
+    from .models import RentPayment
+
+    if not payment_status:
+        return 'payment_history'
+    return Prefetch(
+        'payment_history',
+        queryset=RentPayment.objects.with_status(payment_status),
+    )
+
+
 class RentScheduleView(APIView):
     """Admin-only rent schedule management."""
     permission_classes = [IsAdmin]
 
     def get(self, request):
         from .models import RentSchedule
-        schedules = RentSchedule.objects.all().prefetch_related('payment_history')
+        payment_status = request.query_params.get('payment_status')
+        if payment_status and payment_status not in VALID_RENT_PAYMENT_STATUSES:
+            return Response({'success': False, 'error': 'Invalid payment_status'}, status=400)
+
+        schedules = RentSchedule.objects.all().prefetch_related(
+            _get_payment_history_prefetch(payment_status)
+        )
         serializer = serializers.RentScheduleSerializer(schedules, many=True)
         return Response({'success': True, 'data': serializer.data})
 
@@ -95,8 +117,14 @@ class RentScheduleDetailView(APIView):
 
     def get(self, request, pk):
         from .models import RentSchedule
+        payment_status = request.query_params.get('payment_status')
+        if payment_status and payment_status not in VALID_RENT_PAYMENT_STATUSES:
+            return Response({'success': False, 'error': 'Invalid payment_status'}, status=400)
+
         try:
-            schedule = RentSchedule.objects.prefetch_related('payment_history').get(pk=pk)
+            schedule = RentSchedule.objects.prefetch_related(
+                _get_payment_history_prefetch(payment_status)
+            ).get(pk=pk)
             return Response({'success': True, 'data': serializers.RentScheduleSerializer(schedule).data})
         except RentSchedule.DoesNotExist:
             return Response({'success': False, 'error': 'Schedule not found', 'status': 404}, status=404)
@@ -124,8 +152,24 @@ class RentScheduleDetailView(APIView):
 
 
 class RentPaymentView(APIView):
-    """Admin-only rent payment recording."""
+    """Admin-only rent payment listing and recording."""
     permission_classes = [IsAdmin]
+
+    def get(self, request, schedule_id):
+        from .models import RentSchedule, RentPayment
+        try:
+            schedule = RentSchedule.objects.get(pk=schedule_id)
+        except RentSchedule.DoesNotExist:
+            return Response({'success': False, 'error': 'Schedule not found', 'status': 404}, status=404)
+
+        status_filter = request.query_params.get('status')
+        payments = RentPayment.objects.filter(schedule=schedule)
+        if status_filter:
+            if status_filter not in VALID_RENT_PAYMENT_STATUSES:
+                return Response({'success': False, 'error': 'Invalid status'}, status=400)
+            payments = payments.with_status(status_filter)
+
+        return Response({'success': True, 'data': serializers.RentPaymentSerializer(payments, many=True).data})
 
     def post(self, request, schedule_id):
         from .models import RentSchedule, RentPayment
@@ -287,18 +331,25 @@ def _auto_generate_payments(schedule):
     Auto-generate pending RentPayment records for each month
     from the schedule's start_date up to the current month.
     Skips months that already have a payment record.
-    Marks past-due payments as 'overdue'.
+    Marks past-due pending payments as 'overdue'.
     """
     from .models import RentPayment
     from datetime import date
     import calendar
 
-    today = timezone.now().date()
+    today = timezone.localdate()
     start = schedule.start_date
 
     # Don't generate for non-active schedules
     if schedule.status != 'active':
         return
+
+    # Sync any stale pending records whose due date has already passed
+    RentPayment.objects.filter(
+        schedule=schedule,
+        status='pending',
+        due_date__lt=today,
+    ).update(status='overdue')
 
     # Walk month-by-month from start_date to the current month
     year, month = start.year, start.month
@@ -338,23 +389,23 @@ class MyRentSchedulesView(APIView):
 
     def get(self, request):
         from .models import RentSchedule
+        payment_status = request.query_params.get('payment_status')
+        if payment_status and payment_status not in VALID_RENT_PAYMENT_STATUSES:
+            return Response({'success': False, 'error': 'Invalid payment_status'}, status=400)
+
         # Find schedules linked to this user directly, or by matching tenant name/email
-        schedules = RentSchedule.objects.filter(
-            tenant_user=request.user
-        ).prefetch_related('payment_history')
+        base_qs = RentSchedule.objects.filter(tenant_user=request.user)
 
         # Fallback: also match by email if no direct FK link
-        if not schedules.exists():
-            schedules = RentSchedule.objects.filter(
-                tenant_email=request.user.email
-            ).prefetch_related('payment_history')
+        if not base_qs.exists():
+            base_qs = RentSchedule.objects.filter(tenant_email=request.user.email)
 
         # Auto-generate any missing monthly payment records
-        for schedule in schedules:
+        for schedule in base_qs:
             _auto_generate_payments(schedule)
 
-        # Re-fetch with fresh payment_history after generation
-        schedules = schedules.all()
+        # Re-fetch with fresh payment_history after generation and optional status filtering
+        schedules = base_qs.prefetch_related(_get_payment_history_prefetch(payment_status))
 
         serializer = serializers.RentScheduleSerializer(schedules, many=True)
         return Response({'success': True, 'data': serializer.data})
@@ -1284,7 +1335,7 @@ class StripeWebhookView(APIView):
                     payment = RentPayment.objects.get(pk=int(payment_id))
                     payment.status = 'paid'
                     payment.paid_amount = payment.amount
-                    payment.paid_date = timezone.now().date()
+                    payment.paid_date = timezone.localdate()
                     payment.payment_method = 'stripe'
                     payment.stripe_payment_intent_id = str(getattr(session, 'payment_intent', '') or '')
                     payment.save(update_fields=[
@@ -1351,7 +1402,7 @@ class StripePaymentSuccessView(APIView):
         if payment.status != 'paid':
             payment.status = 'paid'
             payment.paid_amount = payment.amount
-            payment.paid_date = timezone.now().date()
+            payment.paid_date = timezone.localdate()
             payment.payment_method = 'stripe'
             payment.stripe_payment_intent_id = getattr(session, 'payment_intent', '') or ''
             payment.save(update_fields=[
