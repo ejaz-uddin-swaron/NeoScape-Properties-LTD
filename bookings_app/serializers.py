@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from .models import Booking, RentSchedule, RentPayment, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement, ReferencingApplication
+from .services.svg_sanitizer import sanitize_signature_svg
 
 
 class BookingSerializer(serializers.ModelSerializer):
@@ -213,6 +214,39 @@ class TenancyAgreementSerializer(serializers.ModelSerializer):
             'admin_signed_at': obj.admin_signed_at.isoformat() if obj.admin_signed_at else None,
             'fully_signed': obj.tenant_signed and obj.admin_signed,
         }
+
+    def _validate_optional_signature_svg(self, value):
+        if value in (None, ''):
+            return value
+        try:
+            return sanitize_signature_svg(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
+
+    def validate_tenant_signature_svg(self, value):
+        return self._validate_optional_signature_svg(value)
+
+    def validate_admin_signature_svg(self, value):
+        return self._validate_optional_signature_svg(value)
+
+
+class SignAgreementSerializer(serializers.Serializer):
+    signature_svg = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            'required': 'signature_svg is required',
+            'blank': 'signature_svg is required',
+            'null': 'signature_svg is required',
+        },
+    )
+
+    def validate_signature_svg(self, value):
+        try:
+            return sanitize_signature_svg(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
 
 
 class ReferencingApplicationSerializer(serializers.ModelSerializer):

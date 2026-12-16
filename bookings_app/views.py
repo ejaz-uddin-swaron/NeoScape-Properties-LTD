@@ -5,7 +5,8 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.throttling import UserRateThrottle, AnonRateThrottle
 from rooms.permissions import IsAdmin, IsTenant, IsAdminOrTenant
-from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_role, is_admin, is_owner_or_admin
+from accounts.permissions import IsAdminOrTenantRole, IsOwnerOrAdmin
+from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_role, is_admin, is_owner, is_owner_or_admin
 from rooms.models import Room
 from .models import Booking, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement
 from . import serializers
@@ -722,34 +723,38 @@ class TenancyAgreementDetailView(APIView):
 
 
 class SignAgreementView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminOrTenantRole, IsOwnerOrAdmin]
+    owner_fields = ('tenant',)
 
     def post(self, request, pk):
         try:
             agreement = TenancyAgreement.objects.get(pk=pk)
         except TenancyAgreement.DoesNotExist:
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
-            
+
+        self.check_object_permissions(request, agreement)
+
+        serializer = serializers.SignAgreementSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({'success': False, 'error': serializer.errors}, status=400)
+
         user = request.user
-        
-        signature_svg = request.data.get('signature_svg')
-        if not signature_svg:
-            return Response({'success': False, 'error': 'signature_svg is required'}, status=400)
-            
+        signature_svg = serializer.validated_data['signature_svg']
+
         if is_admin(user):
             agreement.admin_signed = True
             agreement.admin_signature_svg = signature_svg
             agreement.admin_signed_at = timezone.now()
-        elif agreement.tenant == user:
+        elif is_owner(user, agreement, 'tenant'):
             agreement.tenant_signed = True
             agreement.tenant_signature_svg = signature_svg
             agreement.tenant_signed_at = timezone.now()
         else:
             return Response({'success': False, 'error': 'You are not authorized to sign this agreement.'}, status=403)
-            
+
         if agreement.tenant_signed and agreement.admin_signed:
             agreement.status = 'signed'
-            
+
         agreement.save()
         return Response({
             'success': True,

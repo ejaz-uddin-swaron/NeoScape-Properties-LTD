@@ -42,3 +42,6 @@ xhtml2pdf>=0.2.16
 
 # Stripe Payments
 stripe>=8.0
+
+# Security / XML Parsing
+defusedxml>=0.7.1
