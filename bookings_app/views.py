@@ -648,81 +648,135 @@ Extracted Document Texts (shared terms/inventories):
 
 # ─── Tenancy Agreement Signatures & Review API ─────────────────────────────────
 
+VALID_AGREEMENT_STATUSES = frozenset({'draft', 'signed', 'rejected'})
+
+
 class TenancyAgreementView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminOrTenantRole, IsOwnerOrAdmin]
+    owner_fields = ('tenant',)
 
     def get(self, request):
         channel_id = request.query_params.get('channel_id')
         user = request.user
-        
+
         if channel_id:
             try:
                 channel = ChatChannel.objects.get(id=channel_id)
-            except ChatChannel.DoesNotExist:
+            except (ChatChannel.DoesNotExist, ValueError, TypeError):
                 return Response({'success': False, 'error': 'Channel not found'}, status=404)
-                
-            if not is_owner_or_admin(user, channel, 'tenant'):
-                return Response({'success': False, 'error': 'Permission denied'}, status=403)
-                
+
+            self.check_object_permissions(request, channel)
             agreements = TenancyAgreement.objects.filter(channel=channel)
         else:
             if is_admin(user):
                 agreements = TenancyAgreement.objects.all()
             else:
                 agreements = TenancyAgreement.objects.filter(tenant=user)
-                
+
         serializer = serializers.TenancyAgreementSerializer(agreements, many=True)
         return Response({'success': True, 'data': serializer.data})
 
 
 class TenancyAgreementDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminOrTenantRole, IsOwnerOrAdmin]
+    owner_fields = ('tenant',)
 
-    def get_object(self, pk):
+    def _get_agreement(self, request, pk):
         try:
-            return TenancyAgreement.objects.get(pk=pk)
+            agreement = TenancyAgreement.objects.get(pk=pk)
         except TenancyAgreement.DoesNotExist:
             return None
+        self.check_object_permissions(request, agreement)
+        return agreement
 
     def get(self, request, pk):
-        agreement = self.get_object(pk)
+        agreement = self._get_agreement(request, pk)
         if not agreement:
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
-            
-        user = request.user
-        if not is_owner_or_admin(user, agreement, 'tenant'):
-            return Response({'success': False, 'error': 'Permission denied'}, status=403)
-            
+
         return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
 
     def patch(self, request, pk):
-        agreement = self.get_object(pk)
+        agreement = self._get_agreement(request, pk)
         if not agreement:
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
-            
-        user = request.user
-        user_is_admin = is_admin(user)
-        
-        status_val = request.data.get('status')
-        text_val = request.data.get('agreement_text')
-        
-        if status_val == 'rejected':
-            # Only an admin or the agreement's own tenant may reject it.
-            if not is_owner_or_admin(user, agreement, 'tenant'):
-                return Response({'success': False, 'error': 'Permission denied'}, status=403)
-            agreement.status = 'rejected'
-            agreement.save(update_fields=['status'])
-            return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
-            
-        if user_is_admin:
-            if text_val:
-                agreement.agreement_text = text_val
-            if status_val:
+
+        if is_admin(request.user):
+            status_val = request.data.get('status')
+            text_val = request.data.get('agreement_text')
+
+            if status_val is not None:
+                if status_val not in VALID_AGREEMENT_STATUSES:
+                    return Response({'success': False, 'error': 'Invalid status'}, status=400)
                 agreement.status = status_val
+
+            if text_val is not None:
+                if not isinstance(text_val, str) or not text_val.strip():
+                    return Response(
+                        {'success': False, 'error': 'agreement_text must be a non-empty string.'},
+                        status=400,
+                    )
+                agreement.agreement_text = text_val
+
             agreement.save()
             return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
-        else:
+
+        # Verified owner tenant may only reject a draft agreement and cannot alter any other fields.
+        extra_keys = set(request.data.keys()) - {'status'}
+        if extra_keys or request.data.get('status') != 'rejected':
             return Response({'success': False, 'error': 'Permission denied'}, status=403)
+
+        if agreement.status != 'draft':
+            return Response(
+                {'success': False, 'error': 'Only draft agreements can be rejected.'},
+                status=400,
+            )
+
+        agreement.status = 'rejected'
+        agreement.save(update_fields=['status'])
+        return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
+
+    def put(self, request, pk):
+        agreement = self._get_agreement(request, pk)
+        if not agreement:
+            return Response({'success': False, 'error': 'Agreement not found'}, status=404)
+
+        if not is_admin(request.user):
+            return Response(
+                {'success': False, 'error': 'Only admins can update tenancy agreements.'},
+                status=403,
+            )
+
+        text_val = request.data.get('agreement_text')
+        if not isinstance(text_val, str) or not text_val.strip():
+            return Response(
+                {'success': False, 'error': 'agreement_text must be a non-empty string.'},
+                status=400,
+            )
+
+        if 'status' in request.data:
+            status_val = request.data.get('status')
+            if status_val not in VALID_AGREEMENT_STATUSES:
+                return Response({'success': False, 'error': 'Invalid status'}, status=400)
+            agreement.status = status_val
+
+        agreement.agreement_text = text_val
+        agreement.save()
+        return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
+
+    def delete(self, request, pk):
+        agreement = self._get_agreement(request, pk)
+        if not agreement:
+            return Response({'success': False, 'error': 'Agreement not found'}, status=404)
+
+        if not is_admin(request.user):
+            return Response(
+                {'success': False, 'error': 'Only admins can delete tenancy agreements.'},
+                status=403,
+            )
+
+        agreement.delete()
+        return Response({'success': True, 'message': 'Agreement deleted'})
 
 
 class SignAgreementView(APIView):
@@ -736,6 +790,12 @@ class SignAgreementView(APIView):
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
 
         self.check_object_permissions(request, agreement)
+
+        if agreement.status == 'rejected':
+            return Response(
+                {'success': False, 'error': 'Cannot sign a rejected agreement.'},
+                status=400,
+            )
 
         serializer = serializers.SignAgreementSerializer(data=request.data)
         if not serializer.is_valid():
