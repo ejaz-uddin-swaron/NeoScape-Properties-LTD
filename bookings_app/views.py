@@ -1,4 +1,5 @@
 import logging
+from django.conf import settings
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -11,6 +12,7 @@ from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_rol
 from rooms.models import Room
 from .models import Booking, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement
 from . import serializers
+from .services.rent_reminders import get_candidate_due_dates, is_cycle_paid
 
 logger = logging.getLogger(__name__)
 
@@ -145,35 +147,41 @@ class RentReminderView(APIView):
 
     def get(self, request):
         from .models import RentSchedule
-        today = timezone.now().date()
+        today = timezone.localdate()
         reminders = []
+        seen_cycles = set()
 
         schedules = RentSchedule.objects.all().prefetch_related('payment_history')
         for schedule in schedules:
             if schedule.status != 'active':
                 continue
 
-            last_day = (timezone.datetime(today.year, today.month, 28) + timezone.timedelta(days=4)).replace(day=1) - timezone.timedelta(days=1)
-            safe_due_day = min(schedule.due_day, last_day.day)
-            due_date = timezone.datetime(today.year, today.month, safe_due_day).date()
-            days_until_due = (due_date - today).days
+            payments = list(schedule.payment_history.all())
+            for due_date in get_candidate_due_dates(schedule.due_day, today):
+                if due_date < schedule.start_date:
+                    continue
+                if schedule.end_date and due_date > schedule.end_date:
+                    continue
 
-            if days_until_due <= 5 and days_until_due >= -30:
-                current_month = today.strftime('%Y-%m')
-                payment_exists = any(
-                    p.due_date.strftime('%Y-%m') == current_month and p.status == 'paid'
-                    for p in schedule.payment_history.all()
-                )
-                if not payment_exists:
-                    reminders.append({
-                        'id': f"rent-{schedule.id}-{current_month}",
-                        'scheduleId': schedule.id,
-                        'roomName': schedule.room_name,
-                        'tenantName': schedule.tenant_name,
-                        'dueDate': due_date.isoformat(),
-                        'amount': float(schedule.monthly_rent),
-                        'dismissed': False,
-                    })
+                days_until_due = (due_date - today).days
+                if not (-30 <= days_until_due <= 5):
+                    continue
+
+                cycle_id = (schedule.id, due_date)
+                if cycle_id in seen_cycles or is_cycle_paid(payments, due_date):
+                    continue
+
+                seen_cycles.add(cycle_id)
+                cycle_key = due_date.strftime('%Y-%m')
+                reminders.append({
+                    'id': f"rent-{schedule.id}-{cycle_key}",
+                    'scheduleId': schedule.id,
+                    'roomName': schedule.room_name,
+                    'tenantName': schedule.tenant_name,
+                    'dueDate': due_date.isoformat(),
+                    'amount': float(schedule.monthly_rent),
+                    'dismissed': False,
+                })
 
         return Response({'success': True, 'data': reminders})
 
@@ -358,8 +366,9 @@ class MyRentRemindersView(APIView):
 
     def get(self, request):
         from .models import RentSchedule
-        today = timezone.now().date()
+        today = timezone.localdate()
         reminders = []
+        seen_cycles = set()
 
         # Get schedules for this tenant
         schedules = RentSchedule.objects.filter(
@@ -375,27 +384,32 @@ class MyRentRemindersView(APIView):
             if schedule.status != 'active':
                 continue
 
-            last_day = (timezone.datetime(today.year, today.month, 28) + timezone.timedelta(days=4)).replace(day=1) - timezone.timedelta(days=1)
-            safe_due_day = min(schedule.due_day, last_day.day)
-            due_date = timezone.datetime(today.year, today.month, safe_due_day).date()
-            days_until_due = (due_date - today).days
+            payments = list(schedule.payment_history.all())
+            for due_date in get_candidate_due_dates(schedule.due_day, today):
+                if due_date < schedule.start_date:
+                    continue
+                if schedule.end_date and due_date > schedule.end_date:
+                    continue
 
-            if days_until_due <= 14 and days_until_due >= -30:
-                current_month = today.strftime('%Y-%m')
-                payment_exists = any(
-                    p.due_date.strftime('%Y-%m') == current_month and p.status == 'paid'
-                    for p in schedule.payment_history.all()
-                )
-                if not payment_exists:
-                    reminders.append({
-                        'id': f"rent-{schedule.id}-{current_month}",
-                        'scheduleId': schedule.id,
-                        'roomName': schedule.room_name,
-                        'dueDate': due_date.isoformat(),
-                        'amount': float(schedule.monthly_rent),
-                        'daysUntilDue': days_until_due,
-                        'isOverdue': days_until_due < 0,
-                    })
+                days_until_due = (due_date - today).days
+                if not (-30 <= days_until_due <= 14):
+                    continue
+
+                cycle_id = (schedule.id, due_date)
+                if cycle_id in seen_cycles or is_cycle_paid(payments, due_date):
+                    continue
+
+                seen_cycles.add(cycle_id)
+                cycle_key = due_date.strftime('%Y-%m')
+                reminders.append({
+                    'id': f"rent-{schedule.id}-{cycle_key}",
+                    'scheduleId': schedule.id,
+                    'roomName': schedule.room_name,
+                    'dueDate': due_date.isoformat(),
+                    'amount': float(schedule.monthly_rent),
+                    'daysUntilDue': days_until_due,
+                    'isOverdue': days_until_due < 0,
+                })
 
         return Response({'success': True, 'data': reminders})
 
@@ -1172,10 +1186,30 @@ class DownloadReferencingReportView(APIView):
 
 # ── Stripe Payment Views ──────────────────────────────────────────────
 
+def _can_access_rent_payment(user, payment) -> bool:
+    """Return True if user is a verified admin or owns the payment's rent schedule."""
+    if is_admin(user):
+        return True
+    schedule = payment.schedule
+    if is_owner(user, schedule, owner_fields=('tenant_user',)):
+        return True
+    if schedule.assignment_id and is_owner(user, schedule.assignment, owner_fields=('tenant',)):
+        return True
+    return False
+
+
+def _build_stripe_redirect_urls() -> tuple[str, str]:
+    """Build trusted Stripe Checkout redirect URLs from server FRONTEND_URL setting."""
+    frontend_base = (getattr(settings, 'FRONTEND_URL', '') or 'https://neoscapeproperties.co.uk').strip().rstrip('/')
+    success_url = f"{frontend_base}/tenant/rent?payment=success&session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{frontend_base}/tenant/rent?payment=cancelled"
+    return success_url, cancel_url
+
+
 class StripeCheckoutSessionView(APIView):
     """
     Create a Stripe Checkout Session for a pending RentPayment.
-    POST body: { "payment_id": 123, "success_url": "...", "cancel_url": "..." }
+    POST body: { "payment_id": 123 }
     """
     permission_classes = [IsAuthenticated]
 
@@ -1188,15 +1222,17 @@ class StripeCheckoutSessionView(APIView):
             return Response({'success': False, 'error': 'payment_id is required'}, status=400)
 
         try:
-            payment = RentPayment.objects.select_related('schedule').get(pk=payment_id)
-        except RentPayment.DoesNotExist:
+            payment = RentPayment.objects.select_related('schedule', 'schedule__assignment').get(pk=payment_id)
+        except (RentPayment.DoesNotExist, ValueError, TypeError):
             return Response({'success': False, 'error': 'Payment not found'}, status=404)
+
+        if not _can_access_rent_payment(request.user, payment):
+            return Response({'success': False, 'error': 'You do not have permission to access this payment.'}, status=403)
 
         if payment.status == 'paid':
             return Response({'success': False, 'error': 'Payment is already paid'}, status=400)
 
-        success_url = request.data.get('success_url', request.build_absolute_uri('/'))
-        cancel_url = request.data.get('cancel_url', request.build_absolute_uri('/'))
+        success_url, cancel_url = _build_stripe_redirect_urls()
 
         try:
             session = create_checkout_session(payment, success_url, cancel_url)
@@ -1212,36 +1248,31 @@ class StripeCheckoutSessionView(APIView):
 class StripeWebhookView(APIView):
     """
     Stripe webhook endpoint to handle payment events.
-    Verifies signature if STRIPE_WEBHOOK_SECRET is set, otherwise accepts raw payload (dev mode).
+    STRIPE_WEBHOOK_SECRET is strictly required; unverified payloads are always rejected.
     """
     permission_classes = []  # No auth — Stripe calls this
     authentication_classes = []
 
     def post(self, request):
         import stripe
-        from django.conf import settings
         from .models import RentPayment
+
+        webhook_secret = (getattr(settings, 'STRIPE_WEBHOOK_SECRET', '') or '').strip()
+        if not webhook_secret:
+            logger.critical("[StripeWebhookView] STRIPE_WEBHOOK_SECRET is missing or empty; refusing to process webhook.")
+            return Response({'error': 'Webhook secret is not configured.'}, status=500)
 
         payload = request.body
         sig_header = request.META.get('HTTP_STRIPE_SIGNATURE', '')
-        webhook_secret = getattr(settings, 'STRIPE_WEBHOOK_SECRET', '')
+        if not sig_header:
+            return Response({'error': 'Missing Stripe-Signature header'}, status=400)
 
-        event = None
-
-        if webhook_secret:
-            try:
-                event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
-            except ValueError:
-                return Response({'error': 'Invalid payload'}, status=400)
-            except stripe.error.SignatureVerificationError:
-                return Response({'error': 'Invalid signature'}, status=400)
-        else:
-            # Dev mode: parse event without signature verification
-            import json
-            try:
-                event = stripe.Event.construct_from(json.loads(payload), stripe.api_key)
-            except Exception:
-                return Response({'error': 'Could not parse event'}, status=400)
+        try:
+            event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
+        except ValueError:
+            return Response({'error': 'Invalid payload'}, status=400)
+        except stripe.error.SignatureVerificationError:
+            return Response({'error': 'Invalid signature'}, status=400)
 
         # Handle checkout.session.completed
         if event and event.type == 'checkout.session.completed':
@@ -1260,7 +1291,7 @@ class StripeWebhookView(APIView):
                         'status', 'paid_amount', 'paid_date',
                         'payment_method', 'stripe_payment_intent_id'
                     ])
-                except RentPayment.DoesNotExist:
+                except (RentPayment.DoesNotExist, ValueError, TypeError):
                     pass
 
         return Response({'status': 'ok'})
@@ -1276,12 +1307,9 @@ class StripePaymentSuccessView(APIView):
 
     def get(self, request):
         import stripe
-        import logging
-        logger = logging.getLogger(__name__)
-        from django.conf import settings
         from .models import RentPayment
 
-        stripe_key = getattr(settings, 'STRIPE_SECRET_KEY', '')
+        stripe_key = (getattr(settings, 'STRIPE_SECRET_KEY', '') or '').strip()
         if not stripe_key:
             logger.error("[StripePaymentSuccessView] STRIPE_SECRET_KEY is missing from settings.")
             return Response({'success': False, 'error': 'Stripe secret key is missing from backend configuration.'}, status=500)
@@ -1308,10 +1336,17 @@ class StripePaymentSuccessView(APIView):
             return Response({'success': False, 'error': 'Could not identify payment record from session'}, status=400)
 
         try:
-            payment = RentPayment.objects.get(pk=int(payment_id))
+            payment = RentPayment.objects.select_related('schedule', 'schedule__assignment').get(pk=int(payment_id))
+        except (ValueError, TypeError):
+            logger.error(f"[StripePaymentSuccessView] Invalid payment_id {payment_id!r} in session {session_id}")
+            return Response({'success': False, 'error': 'Invalid payment identifier in session'}, status=400)
         except RentPayment.DoesNotExist:
             logger.error(f"[StripePaymentSuccessView] RentPayment #{payment_id} not found")
             return Response({'success': False, 'error': f'Payment #{payment_id} record not found'}, status=404)
+
+        if not _can_access_rent_payment(request.user, payment):
+            logger.warning(f"[StripePaymentSuccessView] Forbidden access by user={request.user.pk} to RentPayment #{payment.id}")
+            return Response({'success': False, 'error': 'You do not have permission to access this payment.'}, status=403)
 
         if payment.status != 'paid':
             payment.status = 'paid'

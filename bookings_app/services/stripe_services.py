@@ -1,14 +1,15 @@
 import stripe
 from django.conf import settings
 
-stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', None)
 
 def create_checkout_session(payment, success_url: str, cancel_url: str):
     """
     Create a Stripe Checkout Session for a RentPayment.
     """
-    if not stripe.api_key:
+    api_key = (getattr(settings, 'STRIPE_SECRET_KEY', '') or '').strip()
+    if not api_key:
         raise ValueError("Stripe API key is not configured in backend settings.")
+    stripe.api_key = api_key
 
     # Convert decimal amount to cents (integer)
     amount_in_cents = int(payment.amount * 100)
