@@ -5,6 +5,7 @@ from django.contrib.auth.models import User
 from rest_framework import authentication, exceptions
 from jwt import InvalidTokenError, PyJWKClient
 from .models import Client
+from .roles import resolve_initial_role
 
 
 def _normalize_url(url: str) -> str:
@@ -92,14 +93,18 @@ class SupabaseAuthentication(authentication.BaseAuthentication):
         if not supabase_id:
             raise exceptions.AuthenticationFailed('Token payload missing "sub" claim.')
 
-        # Metadata often contains names
-        user_metadata = payload.get('user_metadata', {})
-        first_name = user_metadata.get('full_name', '').split(' ')[0] if user_metadata.get('full_name') else ''
-        last_name = ' '.join(user_metadata.get('full_name', '').split(' ')[1:]) if user_metadata.get('full_name') else ''
-        app_metadata = payload.get('app_metadata', {})
-        role = app_metadata.get('role') or user_metadata.get('role') or 'customer'
-        if role not in {'customer', 'tenant', 'admin'}:
-            role = 'customer'
+        # SECURITY: user_metadata is editable by the end user (e.g. supplied at
+        # signup via supabase.auth.signUp({ options: { data } })). It is used
+        # ONLY for cosmetic profile fields and NEVER for roles or privileges.
+        user_metadata = payload.get('user_metadata') or {}
+        if not isinstance(user_metadata, dict):
+            user_metadata = {}
+        full_name = user_metadata.get('full_name')
+        if not isinstance(full_name, str):
+            full_name = ''
+        name_parts = full_name.split(' ')
+        first_name = name_parts[0] if full_name else ''
+        last_name = ' '.join(name_parts[1:]) if full_name else ''
 
         # Get or create the Django User
         # We use the Supabase UUID as the username to ensure uniqueness across providers (Discord, Google, etc)
@@ -126,13 +131,18 @@ class SupabaseAuthentication(authentication.BaseAuthentication):
         if user_updated:
             user.save(update_fields=['email', 'first_name', 'last_name'])
 
-        # Ensure the Client profile exists
-        if not hasattr(user, 'client'):
-            Client.objects.create(
+        # Ensure the Client profile exists. The database row is the
+        # authoritative role store; after creation it is only changed via
+        # accounts.roles.assign_role (admin-only). The initial role comes from
+        # server-controlled app_metadata (never admin) or the configured default.
+        if not Client.objects.filter(user=user).exists():
+            Client.objects.get_or_create(
                 user=user,
-                role=role,
-                mobile_no='',
-                image=''
+                defaults={
+                    'role': resolve_initial_role(payload.get('app_metadata')),
+                    'mobile_no': '',
+                    'image': '',
+                },
             )
 
         return (user, token)

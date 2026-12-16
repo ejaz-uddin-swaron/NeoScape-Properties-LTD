@@ -6,7 +6,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework import status
 
 from rooms.models import Room
-from rooms.permissions import IsAdmin
+from accounts.permissions import IsAdminUserRole as IsAdmin
+from accounts.roles import get_user_role
 from core.storage_backends import supabase_storage
 
 
@@ -86,7 +87,6 @@ class VerifyTokenView(APIView):
 
     def get(self, request):
         user = request.user
-        client = getattr(user, 'client', None)
         return Response({
             'success': True,
             'data': {
@@ -94,7 +94,7 @@ class VerifyTokenView(APIView):
                 'user': {
                     'id': user.id,
                     'username': user.username,
-                    'role': getattr(client, 'role', 'customer') if client else 'customer',
+                    'role': get_user_role(user),
                 }
             }
         })
@@ -110,7 +110,6 @@ class MeView(APIView):
 
     def get(self, request):
         user = request.user
-        client = getattr(user, 'client', None)
         return Response({
             'success': True,
             'data': {
@@ -120,7 +119,7 @@ class MeView(APIView):
                     'email': user.email,
                     'first_name': user.first_name,
                     'last_name': user.last_name,
-                    'role': getattr(client, 'role', 'customer') if client else 'customer',
+                    'role': get_user_role(user),
                 }
             }
         })

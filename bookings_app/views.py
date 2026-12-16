@@ -5,6 +5,7 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.throttling import UserRateThrottle, AnonRateThrottle
 from rooms.permissions import IsAdmin, IsTenant, IsAdminOrTenant
+from accounts.roles import ROLE_CUSTOMER, ROLE_TENANT, assign_role, get_user_role, is_admin, is_owner_or_admin
 from rooms.models import Room
 from .models import Booking, TenantAssignment, ChatChannel, ChatMessage, TenancyAgreement
 from . import serializers
@@ -192,16 +193,12 @@ class TenantAssignmentListView(APIView):
         serializer = serializers.TenantAssignmentCreateSerializer(data=request.data)
         if serializer.is_valid():
             assignment = serializer.save()
-            # Auto-promote user to tenant role if they're still a customer
+            # Auto-promote user to tenant role if they're still a customer.
+            # request.user is a verified admin here (IsAdmin), so assign_role
+            # authorises the change.
             try:
-                from accounts.models import Client
-                client, _ = Client.objects.get_or_create(
-                    user=assignment.tenant,
-                    defaults={'mobile_no': '', 'role': 'tenant', 'image': ''}
-                )
-                if client.role == 'customer':
-                    client.role = 'tenant'
-                    client.save(update_fields=['role'])
+                if get_user_role(assignment.tenant) == ROLE_CUSTOMER:
+                    assign_role(assignment.tenant, ROLE_TENANT, actor=request.user)
             except Exception:
                 pass
 
@@ -406,10 +403,8 @@ class ChatChannelView(APIView):
     
     def get(self, request):
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
         
-        if role == 'admin' or user.is_staff:
+        if is_admin(user):
             channels = ChatChannel.objects.select_related('tenant', 'admin').all().prefetch_related('messages')
             serializer = serializers.ChatChannelSerializer(channels, many=True)
             return Response({'success': True, 'data': serializer.data})
@@ -434,10 +429,8 @@ class ChatChannelView(APIView):
 
     def post(self, request):
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
         
-        if role == 'admin' or user.is_staff:
+        if is_admin(user):
             tenant_id = request.data.get('tenant_id')
             property_name = request.data.get('property_name')
             
@@ -472,9 +465,7 @@ class ChatMessageView(APIView):
         
         # Verify permissions: only admin or the channel's tenant can read
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
-        if role != 'admin' and not user.is_staff and channel.tenant != user:
+        if not is_owner_or_admin(user, channel, 'tenant'):
             return Response({'success': False, 'error': 'Permission denied'}, status=403)
             
         messages = channel.messages.all().order_by('created_at')
@@ -488,11 +479,10 @@ class ChatMessageView(APIView):
             return Response({'success': False, 'error': 'Channel not found'}, status=404)
             
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
-        if role != 'admin' and not user.is_staff and channel.tenant != user:
+        user_is_admin = is_admin(user)
+        if not is_owner_or_admin(user, channel, 'tenant'):
             return Response({'success': False, 'error': 'Permission denied'}, status=403)
-            
+
         serializer = serializers.ChatMessageSerializer(data=request.data)
         if serializer.is_valid():
             msg = serializer.save(channel=channel, sender=user)
@@ -508,7 +498,7 @@ class ChatMessageView(APIView):
                     print(f"Extraction failed: {str(e)}")
                 
                 # Copy file to tenant documents if sent by an admin
-                if role == 'admin' or user.is_staff:
+                if user_is_admin:
                     try:
                         from rooms.models import PropertyDocument
                         PropertyDocument.objects.create(
@@ -567,7 +557,7 @@ class GenerateAgreementView(APIView):
         extracted_documents_content = ""
         
         for msg in chat_messages:
-            sender_label = "Admin" if msg.sender.is_staff or (hasattr(msg.sender, 'client') and msg.sender.client.role == 'admin') else "Tenant"
+            sender_label = "Admin" if is_admin(msg.sender) else "Tenant"
             sender_identifier = f"{msg.sender.first_name} {msg.sender.last_name}".strip() or msg.sender.email or msg.sender.username
             chat_log += f"[{msg.created_at.strftime('%Y-%m-%d %H:%M')}] {sender_label} ({sender_identifier}): {msg.content}\n"
             
@@ -660,8 +650,6 @@ class TenancyAgreementView(APIView):
     def get(self, request):
         channel_id = request.query_params.get('channel_id')
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
         
         if channel_id:
             try:
@@ -669,12 +657,12 @@ class TenancyAgreementView(APIView):
             except ChatChannel.DoesNotExist:
                 return Response({'success': False, 'error': 'Channel not found'}, status=404)
                 
-            if role != 'admin' and not user.is_staff and channel.tenant != user:
+            if not is_owner_or_admin(user, channel, 'tenant'):
                 return Response({'success': False, 'error': 'Permission denied'}, status=403)
                 
             agreements = TenancyAgreement.objects.filter(channel=channel)
         else:
-            if role == 'admin' or user.is_staff:
+            if is_admin(user):
                 agreements = TenancyAgreement.objects.all()
             else:
                 agreements = TenancyAgreement.objects.filter(tenant=user)
@@ -698,9 +686,7 @@ class TenancyAgreementDetailView(APIView):
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
             
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
-        if role != 'admin' and not user.is_staff and agreement.tenant != user:
+        if not is_owner_or_admin(user, agreement, 'tenant'):
             return Response({'success': False, 'error': 'Permission denied'}, status=403)
             
         return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
@@ -711,18 +697,20 @@ class TenancyAgreementDetailView(APIView):
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
             
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
+        user_is_admin = is_admin(user)
         
         status_val = request.data.get('status')
         text_val = request.data.get('agreement_text')
         
         if status_val == 'rejected':
+            # Only an admin or the agreement's own tenant may reject it.
+            if not is_owner_or_admin(user, agreement, 'tenant'):
+                return Response({'success': False, 'error': 'Permission denied'}, status=403)
             agreement.status = 'rejected'
             agreement.save(update_fields=['status'])
             return Response({'success': True, 'data': serializers.TenancyAgreementSerializer(agreement).data})
             
-        if role == 'admin' or user.is_staff:
+        if user_is_admin:
             if text_val:
                 agreement.agreement_text = text_val
             if status_val:
@@ -743,14 +731,12 @@ class SignAgreementView(APIView):
             return Response({'success': False, 'error': 'Agreement not found'}, status=404)
             
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
         
         signature_svg = request.data.get('signature_svg')
         if not signature_svg:
             return Response({'success': False, 'error': 'signature_svg is required'}, status=400)
             
-        if role == 'admin' or user.is_staff:
+        if is_admin(user):
             agreement.admin_signed = True
             agreement.admin_signature_svg = signature_svg
             agreement.admin_signed_at = timezone.now()

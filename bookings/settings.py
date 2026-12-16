@@ -110,6 +110,12 @@ SUPABASE_DOCUMENTS_BUCKET = env('SUPABASE_DOCUMENTS_BUCKET', default='documents'
 SUPABASE_SERVICE_ROLE_KEY = env('SUPABASE_SERVICE_ROLE_KEY', default='')
 NEOSCAPE_API_KEY = env('NeoScape_Api_Key', default='')
 
+# Role given to newly provisioned accounts on first authenticated request.
+# Must be 'tenant' or 'customer' -- 'admin' is rejected (see accounts/roles.py).
+# Admin can only be granted by an existing admin (POST /api/auth/manage-role/)
+# or by an operator via `python manage.py user_roles set <user> admin`.
+ACCOUNTS_DEFAULT_ROLE = env('ACCOUNTS_DEFAULT_ROLE', default='tenant')
+
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',

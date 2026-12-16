@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from . import models
 from django.contrib.auth.models import User
+from .roles import get_user_role
 
 class ClientSerializer(serializers.ModelSerializer):
     user = serializers.StringRelatedField(many=False)
@@ -21,8 +22,7 @@ class UserDetailSerializer(serializers.ModelSerializer):
         return getattr(client, 'mobile_no', '') if client else ''
 
     def get_role(self, obj):
-        client = getattr(obj, 'client', None)
-        return getattr(client, 'role', 'customer') if client else 'customer'
+        return get_user_role(obj)
 
 class ProfileUpdateSerializer(serializers.ModelSerializer):
     mobile_no = serializers.CharField(required=False)
@@ -44,7 +44,7 @@ class ProfileUpdateSerializer(serializers.ModelSerializer):
         if mobile_no is not None:
             client, _ = models.Client.objects.get_or_create(
                 user=instance,
-                defaults={'mobile_no': '', 'role': 'customer', 'image': ''}
+                defaults={'mobile_no': '', 'image': ''}
             )
             client.mobile_no = mobile_no
             client.save()

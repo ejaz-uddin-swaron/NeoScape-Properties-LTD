@@ -58,8 +58,8 @@ jobs:
       - name: Run Django system checks
         run: python manage.py check --deploy
 
-      - name: Run tests
-        run: python manage.py test bookings_app --verbosity=3
+      - name: Run tests (isolated in-memory SQLite)
+        run: python manage.py test accounts bookings_app --settings=bookings.settings_test --verbosity=2
 
   deploy:
     needs: test

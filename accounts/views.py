@@ -4,7 +4,9 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from django.contrib.auth.models import User
 from rest_framework import status
-from rooms.permissions import IsAdmin, IsAdminOrTenant
+from rest_framework.exceptions import PermissionDenied
+from .permissions import IsAdminUserRole, IsAdminOrTenantRole
+from .roles import VALID_ROLES, assign_role, get_user_role
 
 # Profile management views.
 # Authentication (login/register/password) is handled entirely by Supabase.
@@ -12,7 +14,7 @@ from rooms.permissions import IsAdmin, IsAdminOrTenant
 
 class ProfileView(APIView):
     """Admin-only profile view/update."""
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminUserRole]
 
     def get(self, request):
         serializer = serializers.UserDetailSerializer(request.user)
@@ -28,7 +30,7 @@ class ProfileView(APIView):
 
 class TenantProfileView(APIView):
     """Tenant self-profile view/update."""
-    permission_classes = [IsAdminOrTenant]
+    permission_classes = [IsAdminOrTenantRole]
 
     def get(self, request):
         serializer = serializers.UserDetailSerializer(request.user)
@@ -44,7 +46,7 @@ class TenantProfileView(APIView):
 
 class UploadProfileImageView(APIView):
     """Admin-only profile image upload."""
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminUserRole]
 
     def post(self, request):
         if 'profile_image' not in request.FILES:
@@ -63,7 +65,7 @@ class UploadProfileImageView(APIView):
 
             client, _ = models.Client.objects.get_or_create(
                 user=request.user,
-                defaults={'mobile_no': '', 'role': 'admin', 'image': ''}
+                defaults={'mobile_no': '', 'image': ''}
             )
             client.image = image_url
             client.save()
@@ -82,7 +84,7 @@ class ManageUserRoleView(APIView):
     Admin-only: Change a user's role.
     POST body: { "user_id": <django_user_id>, "role": "tenant" | "customer" | "admin" }
     """
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminUserRole]
 
     def post(self, request):
         user_id = request.data.get('user_id')
@@ -91,20 +93,18 @@ class ManageUserRoleView(APIView):
         if not user_id or not new_role:
             return Response({'success': False, 'error': 'user_id and role are required'}, status=400)
 
-        if new_role not in ('customer', 'tenant', 'admin'):
+        if new_role not in VALID_ROLES:
             return Response({'success': False, 'error': 'Invalid role. Must be customer, tenant, or admin.'}, status=400)
 
         try:
             target_user = User.objects.get(id=user_id)
-        except User.DoesNotExist:
+        except (User.DoesNotExist, ValueError, TypeError):
             return Response({'success': False, 'error': 'User not found'}, status=404)
 
-        client, _ = models.Client.objects.get_or_create(
-            user=target_user,
-            defaults={'mobile_no': '', 'role': 'customer', 'image': ''}
-        )
-        client.role = new_role
-        client.save(update_fields=['role'])
+        try:
+            assign_role(target_user, new_role, actor=request.user)
+        except PermissionDenied as exc:
+            return Response({'success': False, 'error': str(exc.detail)}, status=403)
 
         return Response({
             'success': True,
@@ -119,7 +119,7 @@ class ManageUserRoleView(APIView):
 
 class ListUsersView(APIView):
     """Admin-only: List all users with their roles."""
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminUserRole]
 
     def get(self, request):
         role_filter = request.query_params.get('role')
@@ -136,7 +136,7 @@ class ListUsersView(APIView):
                 'email': u.email,
                 'firstName': u.first_name,
                 'lastName': u.last_name,
-                'role': getattr(client, 'role', 'customer') if client else 'customer',
+                'role': get_user_role(u),
                 'phone': getattr(client, 'mobile_no', '') if client else '',
             })
 

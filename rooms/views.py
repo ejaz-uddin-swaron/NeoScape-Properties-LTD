@@ -13,6 +13,7 @@ from .serializers import (
 )
 from django.db.models import Q
 from .permissions import IsAdmin, IsTenant, IsAdminOrTenant
+from accounts.roles import is_admin, is_owner_or_admin
 from django.utils import timezone
 from django.conf import settings
 from core.storage_backends import supabase_storage
@@ -299,10 +300,8 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         user = self.request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
 
-        if role == 'admin' or user.is_staff:
+        if is_admin(user):
             # Admin can list all documents with optional filters
             qs = PropertyDocument.objects.all()
             
@@ -346,12 +345,10 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
 
     def create(self, request, *args, **kwargs):
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
 
         serializer = self.get_serializer(data=request.data)
         if serializer.is_valid():
-            if role == 'tenant' and not user.is_staff:
+            if not is_admin(user):
                 # Tenants can only create documents for themselves
                 # Look up their active assignment to populate property, room, and assignment FKs
                 from bookings_app.models import TenantAssignment
@@ -418,13 +415,10 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
     def get_object(self):
         instance = super().get_object()
         user = self.request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
 
         # Tenants can only access their own documents
-        if role != 'admin' and not user.is_staff:
-            if instance.tenant != user and instance.uploaded_by != user:
-                raise PermissionDenied("You do not have permission to access this document.")
+        if not is_owner_or_admin(user, instance, ('tenant', 'uploaded_by')):
+            raise PermissionDenied("You do not have permission to access this document.")
         
         return instance
 
@@ -435,14 +429,12 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
     def update(self, request, *args, **kwargs):
         instance = self.get_object()
         user = request.user
-        client = getattr(user, 'client', None)
-        role = getattr(client, 'role', 'customer') if client else 'customer'
 
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         if serializer.is_valid():
             old_status = instance.status
 
-            if role != 'admin' and not user.is_staff:
+            if not is_admin(user):
                 # Tenants can only update basic fields
                 # Ensure they don't modify status or admin notes
                 serializer.validated_data.pop('status', None)

@@ -154,8 +154,8 @@ class ChatMessageSerializer(serializers.ModelSerializer):
 
 
     def get_sender_role(self, obj):
-        client = getattr(obj.sender, 'client', None)
-        return getattr(client, 'role', 'customer') if client else 'customer'
+        from accounts.roles import get_user_role
+        return get_user_role(obj.sender) or 'customer'
 
 
 class ChatChannelSerializer(serializers.ModelSerializer):
