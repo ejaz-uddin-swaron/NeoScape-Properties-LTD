@@ -1259,6 +1259,12 @@ def _can_access_rent_payment(user, payment) -> bool:
         return True
     if schedule.assignment_id and is_owner(user, schedule.assignment, owner_fields=('tenant',)):
         return True
+    # Same fallback MyRentSchedulesView uses: a schedule with no linked user
+    # is matched to the tenant by email, so that tenant must be able to pay it.
+    schedule_email = (schedule.tenant_email or '').strip().lower()
+    user_email = (getattr(user, 'email', '') or '').strip().lower()
+    if schedule.tenant_user_id is None and schedule_email and schedule_email == user_email:
+        return True
     return False
 
 

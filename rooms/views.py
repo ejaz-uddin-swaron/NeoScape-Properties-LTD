@@ -28,6 +28,15 @@ from core.storage_backends import (
 logger = logging.getLogger(__name__)
 
 
+FILE_LINK_REJECTED_MESSAGE = (
+    'This file link was not accepted. Upload the file again, or use a normal http(s) link.'
+)
+
+
+def _has_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _resolve_client_file_reference(user, raw_file_url, bucket_name: str) -> tuple[str, str]:
     """
     Resolve a client-supplied ``fileUrl`` safely for 2-step uploads and external links.
@@ -442,6 +451,11 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
                 bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
                 raw_file_url = request.data.get('fileUrl') or request.data.get('file_url')
                 uploaded_url, uploaded_path = _resolve_client_file_reference(user, raw_file_url, bucket)
+                if _has_text(raw_file_url) and not uploaded_url:
+                    return Response(
+                        {'success': False, 'error': FILE_LINK_REJECTED_MESSAGE},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
             if not is_admin(user):
                 # Tenants can only create documents for themselves
@@ -546,9 +560,13 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
                 if raw_file_url and raw_file_url != instance.file_url:
                     bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
                     resolved_url, resolved_path = _resolve_client_file_reference(user, raw_file_url, bucket)
-                    if resolved_url:
-                        save_kwargs['file_url'] = resolved_url
-                        save_kwargs['storage_path'] = resolved_path
+                    if not resolved_url:
+                        return Response(
+                            {'success': False, 'error': FILE_LINK_REJECTED_MESSAGE},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    save_kwargs['file_url'] = resolved_url
+                    save_kwargs['storage_path'] = resolved_path
 
             if not is_admin(user):
                 # Tenants can only update basic fields

@@ -90,6 +90,7 @@ class DocumentStorageSecurityTests(TestCase):
         )
         foreign_path = f"documents/{self.tenant_b.id}/secret.pdf"
 
+        before = PropertyDocument.objects.count()
         create_resp = self.client.post(
             '/api/rooms/documents/',
             {
@@ -100,11 +101,17 @@ class DocumentStorageSecurityTests(TestCase):
             },
             format='json',
         )
-        self.assertEqual(create_resp.status_code, 201, create_resp.content)
-        doc_id = create_resp.json()['data']['id']
+        self.assertEqual(create_resp.status_code, 400, create_resp.content)
+        self.assertEqual(PropertyDocument.objects.count(), before)
+
+        ok_resp = self.client.post(
+            '/api/rooms/documents/',
+            {'name': 'Plain Doc', 'type': 'id'},
+            format='json',
+        )
+        self.assertEqual(ok_resp.status_code, 201, ok_resp.content)
+        doc_id = ok_resp.json()['data']['id']
         doc = PropertyDocument.objects.get(pk=doc_id)
-        self.assertEqual(doc.file_url, '')
-        self.assertEqual(doc.storage_path, '')
 
         patch_resp = self.client.patch(
             f'/api/rooms/documents/{doc_id}/',
@@ -115,9 +122,9 @@ class DocumentStorageSecurityTests(TestCase):
             },
             format='json',
         )
-        self.assertEqual(patch_resp.status_code, 200, patch_resp.content)
+        self.assertEqual(patch_resp.status_code, 400, patch_resp.content)
         doc.refresh_from_db()
-        self.assertEqual(doc.name, 'Updated Doc')
+        self.assertEqual(doc.name, 'Plain Doc')
         self.assertEqual(doc.file_url, '')
         self.assertEqual(doc.storage_path, '')
 
@@ -159,7 +166,7 @@ class DocumentStorageSecurityTests(TestCase):
 
         with patch.object(supabase_storage, '_client', mock_client), \
                 patch.object(supabase_storage, '_ensured_buckets', {'documents'}):
-            # 1. Inject foreign fileUrl on create, then delete -> remove must NOT be called
+            # 1. Inject foreign fileUrl on create -> rejected, remove must NOT be called
             injected_resp = self.client.post(
                 '/api/rooms/documents/',
                 {
@@ -172,10 +179,9 @@ class DocumentStorageSecurityTests(TestCase):
                 },
                 format='json',
             )
-            self.assertEqual(injected_resp.status_code, 201)
-            injected_id = injected_resp.json()['data']['id']
-            del_injected = self.client.delete(f'/api/rooms/documents/{injected_id}/')
-            self.assertEqual(del_injected.status_code, 200)
+            # The foreign link is refused outright, so no record exists to delete later.
+            self.assertEqual(injected_resp.status_code, 400)
+            self.assertFalse(PropertyDocument.objects.filter(name='Injected').exists())
             bucket_proxy.remove.assert_not_called()
 
             # 2. Corrupted/legacy DB docs owned by tenant_a pointing outside tenant_a's prefix
@@ -410,12 +416,13 @@ class DocumentStorageSecurityTests(TestCase):
             self.assertEqual(del_resp.status_code, 200, del_resp.content)
             bucket_proxy.remove.assert_not_called()
 
-    def test_disallowed_schemes_and_other_supabase_buckets_are_ignored(self):
+    def test_disallowed_schemes_and_other_supabase_buckets_are_rejected(self):
         self._auth(self.tenant_a_sub)
         bad_urls = [
             'javascript:alert(1)',
             'https://test-project.supabase.co/storage/v1/object/public/images/profiles/admin.png',
         ]
+        before = PropertyDocument.objects.count()
         for idx, bad_url in enumerate(bad_urls):
             resp = self.client.post(
                 '/api/rooms/documents/',
@@ -426,10 +433,18 @@ class DocumentStorageSecurityTests(TestCase):
                 },
                 format='json',
             )
-            self.assertEqual(resp.status_code, 201, resp.content)
-            doc = PropertyDocument.objects.get(pk=resp.json()['data']['id'])
-            self.assertEqual(doc.file_url, '')
-            self.assertEqual(doc.storage_path, '')
+            self.assertEqual(resp.status_code, 400, resp.content)
+            self.assertFalse(resp.json()['success'])
+        self.assertEqual(PropertyDocument.objects.count(), before)
+
+    def test_blank_file_url_still_creates_document_without_file(self):
+        self._auth(self.tenant_a_sub)
+        resp = self.client.post(
+            '/api/rooms/documents/',
+            {'name': 'No file yet', 'type': 'other', 'fileUrl': '   '},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, 201, resp.content)
 
 
 class PublicEndpointThrottlingTests(TestCase):
@@ -487,6 +502,27 @@ class PublicEndpointThrottlingTests(TestCase):
         self.assertIn('Retry-After', throttled_resp.headers)
         self.assertEqual(BookingInterest.objects.count(), 5)
         self.assertEqual(Notification.objects.filter(user=self.admin).count(), 5)
+
+    def test_spoofed_x_forwarded_for_does_not_reset_public_throttle(self):
+        # Render appends the real client IP, so with NUM_PROXIES=1 only the
+        # last hop counts and a made-up first value must not give a new bucket.
+        self.assertEqual(settings.REST_FRAMEWORK['NUM_PROXIES'], 1)
+        for i in range(5):
+            resp = self.client.post(
+                '/api/rooms/public/interest/',
+                self._inquiry_payload(i),
+                format='json',
+                HTTP_X_FORWARDED_FOR=f'10.9.9.{i}, 203.0.113.7',
+            )
+            self.assertEqual(resp.status_code, 201, resp.content)
+
+        resp = self.client.post(
+            '/api/rooms/public/interest/',
+            self._inquiry_payload(99),
+            format='json',
+            HTTP_X_FORWARDED_FOR='10.9.9.200, 203.0.113.7',
+        )
+        self.assertEqual(resp.status_code, 429, resp.content)
 
     def test_public_referencing_scoped_throttle_enforced(self):
         for _ in range(15):

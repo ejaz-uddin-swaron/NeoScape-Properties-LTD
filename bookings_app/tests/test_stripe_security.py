@@ -375,3 +375,70 @@ class StripeSecurityAPITests(TestCase):
         self.assertEqual(success_resp.status_code, 200, success_resp.content)
         self.payment_b.refresh_from_db()
         self.assertEqual(self.payment_b.status, 'paid')
+
+
+class EmailLinkedTenantPaymentTests(TestCase):
+    """A schedule linked to a tenant only by email must still be payable by that tenant."""
+
+    @classmethod
+    def setUpClass(cls):
+        _assert_test_database()
+        super().setUpClass()
+
+    def setUp(self):
+        self.client = APIClient()
+        self.sub = str(uuid.uuid4())
+        self.email = 'emailonly@example.com'
+        self.user = User.objects.create(username=self.sub, email=self.email)
+        Client.objects.create(user=self.user, role='tenant', mobile_no='', image='')
+
+        self.other_sub = str(uuid.uuid4())
+        self.other = User.objects.create(username=self.other_sub, email='someone-else@example.com')
+        Client.objects.create(user=self.other, role='tenant', mobile_no='', image='')
+
+        self.schedule = RentSchedule.objects.create(
+            room_name='Room 5',
+            tenant_name='Email Only',
+            tenant_email='EmailOnly@Example.com',
+            monthly_rent=Decimal('600.00'),
+            start_date=date(2026, 1, 1),
+            tenant_user=None,
+        )
+        self.payment = RentPayment.objects.create(
+            schedule=self.schedule,
+            due_date=date(2026, 2, 1),
+            amount=Decimal('600.00'),
+            status='pending',
+        )
+        self.checkout_url = '/api/bookings/stripe/checkout/'
+
+    def _auth(self, sub, email):
+        token = make_supabase_token(sub=sub, email=email)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_123')
+    @patch('stripe.checkout.Session.create')
+    def test_tenant_matched_by_email_can_start_checkout(self, mock_create):
+        mock_create.return_value = SimpleNamespace(id='cs_test_email', url='https://checkout.stripe.com/c/pay/cs_test_email')
+        self._auth(self.sub, self.email)
+        resp = self.client.post(self.checkout_url, {'payment_id': self.payment.id}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        mock_create.assert_called_once()
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_123')
+    @patch('stripe.checkout.Session.create')
+    def test_other_tenant_still_blocked(self, mock_create):
+        self._auth(self.other_sub, 'someone-else@example.com')
+        resp = self.client.post(self.checkout_url, {'payment_id': self.payment.id}, format='json')
+        self.assertEqual(resp.status_code, 403, resp.content)
+        mock_create.assert_not_called()
+
+    @override_settings(STRIPE_SECRET_KEY='sk_test_123')
+    @patch('stripe.checkout.Session.create')
+    def test_email_match_ignored_when_schedule_has_a_linked_user(self, mock_create):
+        self.schedule.tenant_user = self.other
+        self.schedule.save(update_fields=['tenant_user'])
+        self._auth(self.sub, self.email)
+        resp = self.client.post(self.checkout_url, {'payment_id': self.payment.id}, format='json')
+        self.assertEqual(resp.status_code, 403, resp.content)
+        mock_create.assert_not_called()

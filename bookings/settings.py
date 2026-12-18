@@ -87,6 +87,9 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.UserRateThrottle',
         'rest_framework.throttling.ScopedRateThrottle',
     ],
+    # Number of trusted reverse proxies (Render = 1). Without it DRF keys anon
+    # throttles on the raw X-Forwarded-For header, which a caller can spoof.
+    'NUM_PROXIES': env.int('NUM_PROXIES', default=1),
     'DEFAULT_THROTTLE_RATES': {
         'anon': '30/minute',
         'user': '100/minute',
