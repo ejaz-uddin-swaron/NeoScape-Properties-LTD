@@ -351,6 +351,86 @@ class DocumentStorageSecurityTests(TestCase):
 
                 bucket_proxy.upload.assert_not_called()
 
+    def test_two_step_upload_then_create_accepts_own_scoped_url_and_deletes_cleanly(self):
+        self._auth(self.tenant_a_sub)
+        mock_client, bucket_proxy = _make_mock_supabase_client()
+
+        with patch.object(supabase_storage, '_client', mock_client), \
+                patch.object(supabase_storage, '_ensured_buckets', {'documents'}):
+            upload_resp = self.client.post(
+                '/api/rooms/documents/upload/',
+                {'file': self._pdf_file('passport.pdf')},
+                format='multipart',
+            )
+            self.assertEqual(upload_resp.status_code, 200, upload_resp.content)
+            upload_data = upload_resp.json()['data']
+            uploaded_url = upload_data['url']
+            uploaded_path = upload_data['storagePath']
+
+            create_resp = self.client.post(
+                '/api/rooms/documents/',
+                {
+                    'name': 'Two-Step Passport',
+                    'type': 'id',
+                    'fileUrl': uploaded_url,
+                },
+                format='json',
+            )
+            self.assertEqual(create_resp.status_code, 201, create_resp.content)
+            doc = PropertyDocument.objects.get(pk=create_resp.json()['data']['id'])
+            self.assertEqual(doc.file_url, uploaded_url)
+            self.assertEqual(doc.storage_path, uploaded_path)
+
+            del_resp = self.client.delete(f'/api/rooms/documents/{doc.id}/')
+            self.assertEqual(del_resp.status_code, 200, del_resp.content)
+            bucket_proxy.remove.assert_called_once_with([uploaded_path])
+
+    def test_external_https_url_saved_without_storage_path_and_never_triggers_storage_delete(self):
+        self._auth(self.tenant_a_sub)
+        mock_client, bucket_proxy = _make_mock_supabase_client()
+        external_url = 'https://example.com/shared-lease.pdf'
+
+        with patch.object(supabase_storage, '_client', mock_client), \
+                patch.object(supabase_storage, '_ensured_buckets', {'documents'}):
+            create_resp = self.client.post(
+                '/api/rooms/documents/',
+                {
+                    'name': 'External Lease Link',
+                    'type': 'contract',
+                    'fileUrl': external_url,
+                },
+                format='json',
+            )
+            self.assertEqual(create_resp.status_code, 201, create_resp.content)
+            doc = PropertyDocument.objects.get(pk=create_resp.json()['data']['id'])
+            self.assertEqual(doc.file_url, external_url)
+            self.assertEqual(doc.storage_path, '')
+
+            del_resp = self.client.delete(f'/api/rooms/documents/{doc.id}/')
+            self.assertEqual(del_resp.status_code, 200, del_resp.content)
+            bucket_proxy.remove.assert_not_called()
+
+    def test_disallowed_schemes_and_other_supabase_buckets_are_ignored(self):
+        self._auth(self.tenant_a_sub)
+        bad_urls = [
+            'javascript:alert(1)',
+            'https://test-project.supabase.co/storage/v1/object/public/images/profiles/admin.png',
+        ]
+        for idx, bad_url in enumerate(bad_urls):
+            resp = self.client.post(
+                '/api/rooms/documents/',
+                {
+                    'name': f'Bad URL {idx}',
+                    'type': 'other',
+                    'fileUrl': bad_url,
+                },
+                format='json',
+            )
+            self.assertEqual(resp.status_code, 201, resp.content)
+            doc = PropertyDocument.objects.get(pk=resp.json()['data']['id'])
+            self.assertEqual(doc.file_url, '')
+            self.assertEqual(doc.storage_path, '')
+
 
 class PublicEndpointThrottlingTests(TestCase):
     """Medium Security Issue #12: DRF throttling & public inquiry spam protection."""

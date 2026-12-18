@@ -1,4 +1,5 @@
 import logging
+from urllib.parse import urlparse
 from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -25,6 +26,53 @@ from core.storage_backends import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_client_file_reference(user, raw_file_url, bucket_name: str) -> tuple[str, str]:
+    """
+    Resolve a client-supplied ``fileUrl`` safely for 2-step uploads and external links.
+
+    - Supabase URLs are only accepted when they point inside the authenticated
+      user's own ``documents/<user.id>/`` prefix in the documents bucket,
+      preserving storage IDOR protection.
+    - Non-Supabase ``http://`` / ``https://`` URLs are saved with an empty
+      ``storage_path`` so deleting the DB record never triggers storage deletion.
+    - Unsafe schemes or foreign/traversal paths are ignored (``('', '')``).
+    """
+    if not raw_file_url or not isinstance(raw_file_url, str):
+        return '', ''
+
+    url = raw_file_url.strip()
+    if not url:
+        return '', ''
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return '', ''
+
+    supabase_url = (getattr(settings, 'SUPABASE_URL', '') or '').strip()
+    supabase_host = urlparse(supabase_url).netloc.lower() if supabase_url else ''
+    bucket_marker = f'/object/public/{bucket_name}/'
+    is_supabase_url = (
+        bucket_marker in url
+        or (bool(supabase_host) and parsed.netloc.lower() == supabase_host)
+        or '/storage/v1/object/' in parsed.path
+    )
+
+    if is_supabase_url:
+        if supabase_host and parsed.netloc.lower() != supabase_host:
+            return '', ''
+        extracted = supabase_storage.extract_storage_path(url, bucket_name)
+        if extracted and supabase_storage.is_path_within_prefix(extracted, f'documents/{user.id}/'):
+            return url, extracted
+        logger.warning(
+            "Blocked untrusted Supabase fileUrl for user=%s: %r",
+            getattr(user, 'pk', None),
+            url,
+        )
+        return '', ''
+
+    return url, ''
 
 
 # ─── Admin Room Views (existing) ──────────────────────────────────────────────
@@ -390,6 +438,10 @@ class PropertyDocumentListView(generics.ListCreateAPIView):
                         },
                         status=status.HTTP_503_SERVICE_UNAVAILABLE,
                     )
+            else:
+                bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
+                raw_file_url = request.data.get('fileUrl') or request.data.get('file_url')
+                uploaded_url, uploaded_path = _resolve_client_file_reference(user, raw_file_url, bucket)
 
             if not is_admin(user):
                 # Tenants can only create documents for themselves
@@ -484,6 +536,19 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
         serializer = self.get_serializer(instance, data=request.data, partial=True)
         if serializer.is_valid():
             old_status = instance.status
+            save_kwargs = {}
+            if 'fileUrl' in request.data or 'file_url' in request.data:
+                raw_file_url = (
+                    request.data.get('fileUrl')
+                    if 'fileUrl' in request.data
+                    else request.data.get('file_url')
+                )
+                if raw_file_url and raw_file_url != instance.file_url:
+                    bucket = getattr(settings, 'SUPABASE_DOCUMENTS_BUCKET', 'documents')
+                    resolved_url, resolved_path = _resolve_client_file_reference(user, raw_file_url, bucket)
+                    if resolved_url:
+                        save_kwargs['file_url'] = resolved_url
+                        save_kwargs['storage_path'] = resolved_path
 
             if not is_admin(user):
                 # Tenants can only update basic fields
@@ -493,10 +558,10 @@ class PropertyDocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
                 serializer.validated_data.pop('tenant_id', None)
                 serializer.validated_data.pop('assignment_id', None)
                 serializer.validated_data.pop('room_id', None)
-                serializer.save()
+                serializer.save(**save_kwargs)
             else:
                 # Admins can update all fields
-                serializer.save()
+                serializer.save(**save_kwargs)
 
                 # Trigger review notification if status changes (e.g. approved/rejected)
                 new_status = serializer.validated_data.get('status') or request.data.get('status')
