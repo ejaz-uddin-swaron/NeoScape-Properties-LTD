@@ -1,0 +1,21 @@
+services:
+  neoscape-api:
+    container_name: neoscape-api
+    build: .
+    image: ${DOCKER_IMAGE:-neoscape-api:local}
+    env_file:
+      - .env
+    restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - homenet-api_homenet-network
+
+networks:
+  homenet-api_homenet-network:
+    external: true
